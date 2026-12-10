@@ -4,7 +4,7 @@
 基于 AgentScope 2.0-Java（+ Spring Boot + DashScope）复现的可运行项目，含可视化页面与调试助手（火焰图/流程图）。
 
 本地复现教程：[环境准备、源码构建、启动、验收与 wizard 向导](本地复现教程.md)。
-Windows 可运行 `pwsh -NoProfile -File scripts/reproduce.ps1 -Action Start`；
+Windows 可先运行 `pwsh -NoProfile -File scripts/reproduce.ps1 -Action Build`，再运行同一脚本的 `-Action Start`。
 脚本使用独立演示数据目录，并保持 Mock 模式。
 
 ## 一、启动（离线演示，无需 API Key）
@@ -14,7 +14,7 @@ Windows 可运行 `pwsh -NoProfile -File scripts/reproduce.ps1 -Action Start`；
 $env:ALIGO_DEMO_PASSWORD = '<至少12个字符的演示密码>'
 mvn -q package -DskipTests
 java -jar target\aligo-travel-agent-1.0.0.jar
-# 浏览器打开 http://localhost:8080/，使用 demo-user 和上述密码登录
+# 浏览器打开 http://localhost:8080/login，使用 demo-user 和上述密码登录
 ```
 
 > 未设置`ALIGO_DEMO_PASSWORD`时，应用会生成随机临时密码并写入启动日志，重启后失效。
@@ -26,8 +26,8 @@ java -jar target\aligo-travel-agent-1.0.0.jar
 
 | 模式 | 触发 | 效果 |
 |---|---|---|
-| **Mock 剧本**（默认） | 无 `DASHSCOPE_API_KEY` | `ScriptedMockModel` 确定性剧本，走真实 ReActAgent / Hook / Tool 代码路径，离网可完整演示 |
-| **真模型** | 设置 `DASHSCOPE_API_KEY` 与 DASHSCOPE_MODEL | 底层 Model 切换通义千问，编排不变 |
+| **Mock 剧本**（默认） | `travel.llm.provider=mock` | `ScriptedMockModel` 确定性剧本，走真实 ReActAgent / Hook / Tool 代码路径，离网可完整演示 |
+| **真模型** | 设置 `DASHSCOPE_API_KEY`，启动 JAR 时传入 `--travel.llm.provider=dashscope`。可用 `--travel.llm.model-id=dashscope:qwen-plus` 指定模型 | 底层 Model 切换通义千问，编排不变 |
 
 脚本化演示语句（聊天框点快捷按钮或直接粘贴）：
 

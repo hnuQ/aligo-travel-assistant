@@ -25,6 +25,8 @@ class ApprovalToolTest {
         RequestIdentity identity = new RequestIdentity("demo-user", "tenant-demo", "session-1", "request-1");
         String first = tool.approval_submit("上海", "2026-12-12", "2000", "项目验收", identity);
         String second = tool.approval_submit("上海", "2026-12-12", "2000", "项目验收", identity);
+        assertEquals("approval", json(first).path("_card").asText());
+        assertEquals("approval", json(second).path("_card").asText());
         assertEquals(json(first).get("applyId"), json(second).get("applyId"));
         assertEquals(1, approvals().size());
         assertThrows(IllegalStateException.class,
