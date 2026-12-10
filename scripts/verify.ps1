@@ -4,6 +4,7 @@ Set-StrictMode -Version Latest
 $repo = Split-Path $PSScriptRoot -Parent
 $localRoot = Join-Path $repo '.local-repro'
 $stateFile = Join-Path $localRoot 'server.json'
+New-Item -ItemType Directory -Path $localRoot -Force | Out-Null
 if (!$BaseUrl) {
     if (!(Test-Path $stateFile)) { throw '请先用 reproduce.ps1 启动服务。' }
     $BaseUrl = (Get-Content -Raw -Encoding utf8 $stateFile | ConvertFrom-Json).baseUrl
@@ -21,10 +22,49 @@ function Assert($Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards) {
-    $url = $BaseUrl + '/api/chat/stream?tenantId=tenant-alibaba&userId=repro-user&sessionId=' + $sessionId + '&query=' + [uri]::EscapeDataString($Query)
-    $response = Invoke-WebRequest -Uri $url -TimeoutSec 60
-    $events = @([regex]::Matches($response.Content, '(?m)^event:([^\r\n]+)\r?\ndata:([^\r\n]+)') | ForEach-Object {
+function Invoke-LocalRequest([scriptblock]$Request) {
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        try {
+            return (& $Request)
+        } catch {
+            $socket = $_.Exception.GetBaseException()
+            if ($attempt -eq 3 -or $socket -isnot [Net.Sockets.SocketException] -or
+                $socket.SocketErrorCode -ne [Net.Sockets.SocketError]::AddressAlreadyInUse) { throw }
+            Start-Sleep -Milliseconds (250 * $attempt)
+        }
+    }
+}
+
+function Connect-Demo {
+    $password = $env:ALIGO_DEMO_PASSWORD
+    if (!$password -and (Test-Path -LiteralPath $stateFile)) {
+        $state = Get-Content -LiteralPath $stateFile -Raw -Encoding utf8 | ConvertFrom-Json
+        if ($state.baseUrl -eq $BaseUrl -and (Test-Path -LiteralPath $state.stdout)) {
+            $log = Get-Content -LiteralPath $state.stdout -Raw -Encoding utf8
+            $password = [regex]::Match($log, '账号：demo-user，密码：([A-Za-z0-9_-]+)').Groups[1].Value
+        }
+    }
+    Assert $password '请在当前会话设置服务启动时使用的 ALIGO_DEMO_PASSWORD。'
+    $demo = [Microsoft.PowerShell.Commands.WebRequestSession]::new()
+    $login = Invoke-LocalRequest { Invoke-WebRequest ($BaseUrl + '/login') -TimeoutSec 10 -WebSession $demo }
+    $csrf = [regex]::Match($login.Content, 'name="_csrf"[^>]*\svalue="([^"]+)"').Groups[1].Value
+    Assert $csrf '登录页缺少 CSRF 令牌。'
+    $form = @{ username = 'demo-user'; password = $password; _csrf = $csrf }
+    $null = Invoke-LocalRequest { Invoke-WebRequest ($BaseUrl + '/login') -Method Post -TimeoutSec 10 -WebSession $demo -Body $form }
+    $provider = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/provider') -TimeoutSec 10 -WebSession $demo }
+    Assert ($provider -is [System.Collections.IDictionary] -or $provider -is [pscustomobject]) '演示账号登录失败。'
+    Assert ($provider.provider -eq 'mock') '当前服务不是 Mock 模型。'
+    return $demo
+}
+
+function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards,
+                  [string]$Tenant = 'tenant-alibaba', [string]$ChatSession = $sessionId,
+                  [string]$RequestId = [guid]::NewGuid().ToString('N')) {
+    $url = $BaseUrl + '/api/chat/stream?tenantId=' + $Tenant + '&sessionId=' + $ChatSession +
+        '&requestId=' + $requestId + '&query=' + [uri]::EscapeDataString($Query)
+    $response = Invoke-LocalRequest { Invoke-WebRequest -Uri $url -TimeoutSec 60 -WebSession $webSession }
+    $content = $utf8.GetString($response.RawContentStream.ToArray())
+    $events = @([regex]::Matches($content, '(?m)^event:([^\r\n]+)\r?\ndata:([^\r\n]+)') | ForEach-Object {
         [pscustomobject]@{ type = $_.Groups[1].Value.Trim(); data = ($_.Groups[2].Value | ConvertFrom-Json) }
     })
     Assert ($events.Count -gt 0) ($Name + '：没有 SSE 事件。')
@@ -36,11 +76,11 @@ function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards
     $actualCards = @($events | Where-Object type -eq 'card' | ForEach-Object { $_.data.data._card })
     foreach ($card in $Cards) { Assert ($card -in $actualCards) ($Name + '：缺少卡片 ' + $card) }
     $traceId = $done[0].data.traceId
-    $trace = Invoke-RestMethod ($BaseUrl + '/api/debug/trace/' + $traceId) -TimeoutSec 10
+    $trace = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/trace/' + $traceId + '?tenantId=' + $Tenant) -TimeoutSec 10 -WebSession $webSession }
     Assert (@($trace.spans).Count -gt 0) ($Name + '：Trace 没有 span。')
-    $prompts = @(Invoke-RestMethod ($BaseUrl + '/api/debug/prompts/' + $traceId) -TimeoutSec 10)
+    $prompts = @(Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/prompts/' + $traceId + '?tenantId=' + $Tenant) -TimeoutSec 10 -WebSession $webSession })
     Assert ($prompts.Count -gt 0) ($Name + '：没有 Prompt 快照。')
-    $flow = Invoke-RestMethod ($BaseUrl + '/api/debug/trace/' + $traceId + '/flow') -TimeoutSec 10
+    $flow = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/trace/' + $traceId + '/flow?tenantId=' + $Tenant) -TimeoutSec 10 -WebSession $webSession }
     Assert ($flow.mermaid -match 'graph TD') ($Name + '：流程图数据缺失。')
     $entry = [pscustomobject]@{ name = $Name; lane = $Lane; cards = $actualCards; traceId = $traceId; spans = @($trace.spans).Count; elapsedMs = $done[0].data.elapsedMs; status = 'PASS' }
     $results.Add($entry)
@@ -49,33 +89,48 @@ function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards
 }
 
 try {
-    $provider = Invoke-RestMethod ($BaseUrl + '/api/debug/provider') -TimeoutSec 5
-    Assert ($provider.provider -eq 'mock') '当前服务不是 mock 模式。'
+    $webSession = Connect-Demo
     foreach ($path in @('/', '/chat.html', '/debug.html', '/tech.html', '/app.js', '/app.css', '/debug.js', '/mermaid.min.js')) {
-        $page = Invoke-WebRequest ($BaseUrl + $path) -TimeoutSec 10
+        $page = Invoke-LocalRequest { Invoke-WebRequest ($BaseUrl + $path) -TimeoutSec 10 -WebSession $webSession }
         Assert ($page.StatusCode -eq 200) ('页面/资源失败：' + $path)
     }
     $null = Run-Chat '快车道规划' '为我规划行程：明天杭州到上海出差，预算800' 'fast' @('flight', 'hotel', 'weather', 'itinerary')
+    $dateEvents = Run-Chat '斜线日期规划' '为我规划行程：2027/1/3杭州到上海出差，预算800' 'fast' @('itinerary')
+    $itinerary = ($dateEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'itinerary' }).data.data
+    Assert ($itinerary.date -eq '2027-01-03') '行程卡片日期未转成 ISO 格式。'
     $null = Run-Chat '慢车道多意图' '后天去北京出差，看看机票和酒店，顺便说下住宿报销标准' 'slow' @('flight', 'hotel', 'itinerary', 'kb')
     $null = Run-Chat '天气查询' '查一下北京明天的天气' 'slow' @('weather')
+    $null = Run-Chat '第二租户独立会话' '查一下北京明天的天气' 'slow' @('weather') 'tenant-demo' ('repro-' + [guid]::NewGuid().ToString('N'))
     $null = Run-Chat '政策问答' '差旅报销标准是什么' 'slow' @('kb')
-    $approvalEvents = Run-Chat '提交演示申请' '为我提申请：后天去武汉出差两天，预算800，事由为本地复现验收' 'fast' @('approval')
+    $approvalQuery = '为我提申请：2027/1/3去武汉出差，预算800，事由为本地复现验收'
+    $approvalRequestId = [guid]::NewGuid().ToString('N')
+    $approvalEvents = Run-Chat '提交演示申请' $approvalQuery 'fast' @('approval') -RequestId $approvalRequestId
     $approval = @($approvalEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
     $listEvents = Run-Chat '查询申请记录' '查询所有出差申请记录' 'slow' @('approval_list')
     $list = @($listEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
     Assert ($approval.applyId -in @($list.records | ForEach-Object { $_.applyId })) '提交的申请未出现在列表中。'
-    $memory = Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $sessionId) -TimeoutSec 10
+    $listText = ($listEvents | Where-Object type -eq 'text' | ForEach-Object { $_.data.delta }) -join ''
+    Assert ($listText -match '记录已查询' -and $listText -notmatch '审批单已提交') '查询记录时汇总误报申请已提交。'
+    $memory = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $sessionId) -TimeoutSec 10 -WebSession $webSession }
     Assert (@($memory.turns).Count -ge 6) '会话轮次未写回。'
-    $eval = Invoke-RestMethod ($BaseUrl + '/api/debug/eval/intent') -TimeoutSec 10
+    $eval = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/eval/intent') -TimeoutSec 10 -WebSession $webSession }
     Assert ($eval.total -eq 10) '内置车道演示评测未返回 10 条用例。'
     if ($Restart) {
         $managed = Get-Content -Raw -Encoding utf8 $stateFile | ConvertFrom-Json
         Assert ($managed.baseUrl -eq $BaseUrl) '重启验收只允许操作 reproduce.ps1 管理的当前服务。'
         & (Join-Path $PSScriptRoot 'reproduce.ps1') -Action Stop
-        & (Join-Path $PSScriptRoot 'reproduce.ps1') -Action Start -Port $uri.Port
+        if ($LASTEXITCODE -ne 0) { throw '无法停止当前演示服务。' }
+        $startArgs = @{ Action = 'Start'; Port = $uri.Port; JavaHome = (Split-Path (Split-Path $managed.java)) }
+        if ($managed.jar -eq (Join-Path $repo 'target\aligo-travel-agent-1.0.0.jar')) { $startArgs.UseExistingJar = $true }
+        & (Join-Path $PSScriptRoot 'reproduce.ps1') @startArgs
+        if ($LASTEXITCODE -ne 0) { throw '无法重启当前演示服务。' }
+        $webSession = Connect-Demo
         $persistEvents = Run-Chat '重启后查询申请' '查询所有出差申请记录' 'slow' @('approval_list')
         $persistList = @($persistEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
         Assert ($approval.applyId -in @($persistList.records | ForEach-Object { $_.applyId })) '重启后申请记录丢失。'
+        $retryEvents = Run-Chat '重启后重试审批' $approvalQuery 'fast' @('approval') -RequestId $approvalRequestId
+        $retry = @($retryEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'approval' })[0].data.data
+        Assert ($retry.applyId -eq $approval.applyId) '重启后使用同一请求编号生成了新申请。'
     }
     $report = @{ status = 'PASS'; checkedUtc = [DateTime]::UtcNow.ToString('o'); baseUrl = $BaseUrl; sessionId = $sessionId; approvalId = $approval.applyId; cases = @($results.ToArray()); note = '验证 Mock 端到端流程；内置 v1 为模拟对照，不证明真实模型准确率。' }
     $report.restartChecked = [bool]$Restart

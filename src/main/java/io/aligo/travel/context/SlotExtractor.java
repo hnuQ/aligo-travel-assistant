@@ -5,6 +5,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -29,8 +30,8 @@ public final class SlotExtractor {
             "大理", "桂林", "黄山", "九江", "赣州", "洛阳", "唐山", "秦皇岛", "威海", "烟台");
 
     private static final Pattern ROUTE_ARROW = Pattern.compile("([\\u4e00-\\u9fa5]{2,3})(?:到|去|→|->|往|飞)([\\u4e00-\\u9fa5]{2,3})");
-    private static final Pattern DATE_EXPLICIT = Pattern.compile("((?:19|20)\\d{2}[年\\-/]\\d{1,2}[月\\-/]\\d{1,2}日?)");
-    private static final Pattern DATE_MD = Pattern.compile("(\\d{1,2}月\\d{1,2}日)");
+    private static final Pattern DATE_EXPLICIT = Pattern.compile("((?:19|20)\\d{2})[年\\-/](\\d{1,2})[月\\-/](\\d{1,2})日?");
+    private static final Pattern DATE_MD = Pattern.compile("(\\d{1,2})月(\\d{1,2})日");
 
     private static final DateTimeFormatter DATE_FMT = DateTimeFormatter.ofPattern("yyyy-MM-dd");
 
@@ -67,12 +68,11 @@ public final class SlotExtractor {
         } else {
             Matcher em = DATE_EXPLICIT.matcher(query);
             if (em.find()) {
-                date = em.group(1).replace('年', '-').replace('月', '-').replace('日', ' ').trim();
+                date = formatDate(Integer.parseInt(em.group(1)), em.group(2), em.group(3));
             } else {
                 Matcher mm = DATE_MD.matcher(query);
                 if (mm.find()) {
-                    String md = mm.group(1).replace('月', '-').replace('日', ' ').trim();
-                    date = today.getYear() + "-" + md;
+                    date = formatDate(today.getYear(), mm.group(1), mm.group(2));
                 }
             }
         }
@@ -82,6 +82,10 @@ public final class SlotExtractor {
         slots.put("date", date);
         slots.put("budget", extractBudget(query));
         return slots;
+    }
+
+    private static String formatDate(int year, String month, String day) {
+        return String.format(Locale.ROOT, "%04d-%02d-%02d", year, Integer.parseInt(month), Integer.parseInt(day));
     }
 
     private static String extractBudget(String query) {

@@ -4,8 +4,10 @@
 // ============================================================================
 const $ = (id) => document.getElementById(id);
 const chat = $("chat");
-let curSession = localStorage.getItem("aligo_session") || "";
-let pendingRequest = null;  // { id, query, tenant, sessionId } 仅保存到本次操作成功或明确失败
+const tenantSelect = $("tenant");
+const sessionKey = tenant => "aligo_session:" + tenant;
+let curSession = localStorage.getItem(sessionKey(tenantSelect.value)) || "";
+const pendingRequests = new Map();
 let es = null;
 let curAgentMsg = null;      // 当前 assistant 消息容器 {agentKey: {msgEl, bodyEl, textEl, thinkEl}}
 let taskNodes = new Map();   // taskId -> node
@@ -21,11 +23,20 @@ function debugUrl(path) {
 }
 
 // ---------- provider badge ----------
-fetch("/api/debug/provider").then(r => r.json()).then(j => {
+fetch("/api/debug/provider").then(async response => {
   const b = $("providerBadge");
+  if (response.redirected) {
+    const login = document.createElement("a");
+    login.href = "/login";
+    login.textContent = "登录后开始对话";
+    b.replaceChildren(login);
+    return;
+  }
+  if (!response.ok) throw new Error("模型状态读取失败");
+  const j = await response.json();
   b.textContent = "LLM: " + (j.provider === "mock" ? "剧本模型(mock)" : "通义千问(dashscope)");
   b.className = "badge " + j.provider;
-});
+}).catch(() => { $("providerBadge").textContent = "模型状态未知"; });
 
 // ---------- 快捷演示 ----------
 function demo(btn, lane) {
@@ -37,6 +48,18 @@ function demo(btn, lane) {
 // ---------- 发送 ----------
 $("input").addEventListener("keydown", (e) => { if (e.key === "Enter") send(); });
 $("sendBtn").addEventListener("click", send);
+tenantSelect.addEventListener("change", () => {
+  ++historyVersion;
+  const tenant = tenantSelect.value;
+  curSession = localStorage.getItem(sessionKey(tenant)) || "";
+  const pending = pendingRequests.get(tenant);
+  $("input").value = pending ? pending.query : "";
+  flushType();
+  chat.innerHTML = "";
+  colsReset();
+  resetPanels();
+  loadHistory();
+});
 
 
 // ---------- 加载历史（多轮对话回显）----------
@@ -79,7 +102,8 @@ function send() {
   const q = $("input").value.trim();
   if (!q || es) return;
   if (q.length > 4000) { alert("问题长度不能超过4000个字符"); return; }
-  const tenant = $("tenant").value;
+  const tenant = tenantSelect.value;
+  let pendingRequest = pendingRequests.get(tenant);
   if (tenant.length > 128 || curSession.length > 128) { alert("会话或租户标识过长"); return; }
   if (pendingRequest && (q !== pendingRequest.query || tenant !== pendingRequest.tenant
       || curSession !== pendingRequest.sessionId)) {
@@ -96,9 +120,11 @@ function send() {
       tenant,
       sessionId: curSession
     };
+    pendingRequests.set(tenant, pendingRequest);
   }
   $("input").value = "";
   $("sendBtn").disabled = true;
+  tenantSelect.disabled = true;
   ++historyVersion;
   addMsg("user", q, "");
   resetPanels();
@@ -107,33 +133,34 @@ function send() {
   const params = new URLSearchParams({ query: request.query, tenantId: request.tenant, requestId: request.id });
   if (request.sessionId) params.set("sessionId", request.sessionId);
   const url = `/api/chat/stream?${params.toString()}`;
-            + (request.sessionId ? `&sessionId=${encodeURIComponent(request.sessionId)}` : "");
   const source = new EventSource(url);
   es = source;
-  source.onerror = () => {
-    if (!es) return;
-    addMsg("assistant", "连接已中断，服务端已取消本次请求。请检查服务后重试，系统会复用同一请求编号以避免重复审批。", "");
+  source.onerror = (e) => {
+    if (es !== source || typeof e.data === "string") return;
+    $("input").value = request.query;
+    addMsg("assistant", "连接已中断。重试会复用同一请求编号，避免重复提交审批。", "");
     closeStream();
   };
   ["session_started","meta","task_update","think","text","card","agent_start","agent_end","warn","error","done"]
     .forEach(t => source.addEventListener(t, e => {
-      if (es !== source) return;
-      try { onEvent(e); }
+      if (es !== source || typeof e.data !== "string") return;
+      try { onEvent(e, request); }
       catch (err) {
         console.error(err);
+        $("input").value = request.query;
         addMsg("assistant", "响应解析失败，请重试，系统会复用同一请求编号。", "");
         closeStream();
       }
     }));
 }
 
-function onEvent(e) {
+function onEvent(e, request) {
   const type = e.type;
   const d = JSON.parse(e.data);
   if (type === "session_started") {
     curSession = d.sessionId;
-    if (pendingRequest) pendingRequest.sessionId = curSession;
-    localStorage.setItem("aligo_session", curSession);
+    request.sessionId = curSession;
+    localStorage.setItem(sessionKey(request.tenant), curSession);
   } else if (type === "meta") {
     onMeta(d);
   } else if (type === "task_update") {
@@ -151,11 +178,11 @@ function onEvent(e) {
     addMsg("assistant", "⚠ " + d.message, "");
   } else if (type === "error") {
     addMsg("assistant", "出错了：" + d.message, "");
-    pendingRequest = null;
+    pendingRequests.delete(request.tenant);
     closeStream();
   } else if (type === "done") {
     lastTraceId = d.traceId;
-    pendingRequest = null;
+    pendingRequests.delete(request.tenant);
     loadDebugPanels();
     closeStream();
   }
@@ -164,6 +191,7 @@ function onEvent(e) {
 function closeStream() {
   if (es) { es.close(); es = null; }
   $("sendBtn").disabled = false;
+  tenantSelect.disabled = false;
   flushType();
 }
 
@@ -411,9 +439,14 @@ function onMeta(d) {
 }
 
 function resetPanels() {
+  lastTraceId = null;
+  lastFlameTrace = null;
+  const flame = $("flame");
+  flame.width = flame.width;
   taskNodes = new Map();
   renderThinking();
   $("thinking").innerHTML = "";
+  $("traceMeta").textContent = "发送问题后显示本轮意图与调度。";
   $("traceDetail").innerHTML = "";
   $("promptList").innerHTML = "";
   $("memView").innerHTML = "";
@@ -426,6 +459,7 @@ function loadDebugPanels() { if (lastTraceId) loadTrace(lastTraceId); }
 function loadTrace(tid) {
   // Trace 详情
   fetch(debugUrl(`trace/${encodeURIComponent(tid)}`)).then(r => r.json()).then(t => {
+    if (tid !== lastTraceId) return;
     const spans = t.spans || [];
     let html = `<div class="meta"><b>Trace ${escapeHtml(t.traceId)}</b><br>
       lane=${escapeHtml(t.lane)}　总耗时=${Math.round(t.durationMs)}ms　span 数=${spans.length}<br>
@@ -441,15 +475,19 @@ function loadTrace(tid) {
   });
   // 流程图
   fetch(debugUrl(`trace/${encodeURIComponent(tid)}/flow`)).then(r => r.json()).then(j => {
+    if (tid !== lastTraceId) return;
     $("flowSrc").textContent = j.mermaid;
     try {
       if (window.mermaid) {
-        mermaid.render("flowG", j.mermaid).then(r2 => { $("flowSvg").innerHTML = r2.svg; });
+        mermaid.render("flowG", j.mermaid).then(r2 => {
+          if (tid === lastTraceId) $("flowSvg").innerHTML = r2.svg;
+        });
       }
     } catch (e) { /* 保留源码显示 */ }
   });
   // Prompt 快照
   fetch(debugUrl(`prompts/${encodeURIComponent(tid)}`)).then(r => r.json()).then(arr => {
+    if (tid !== lastTraceId) return;
     $("promptList").innerHTML = (arr || []).map(p =>
       `<div class="tnode DONE" style="--lv:0"><div class="head"><span class="name">${escapeHtml(p.agentKey)}</span>
        <span class="lbl">stage=${escapeHtml(p.stage)} · ${new Date(p.ts).toLocaleTimeString()}</span></div>
@@ -457,15 +495,18 @@ function loadTrace(tid) {
   });
 }
 
-function loadMemory() {
-  if (!curSession) {
+function loadMemory(session = curSession) {
+  const tenant = tenantSelect.value;
+  if (!session) {
     fetch(debugUrl("sessions")).then(r => r.json()).then(arr => {
-      if (arr && arr.length && arr[0].sessionId) { curSession = arr[0].sessionId; loadMemory(); }
+      if (tenant !== tenantSelect.value || curSession) return;
+      if (arr && arr.length && arr[0].sessionId) loadMemory(arr[0].sessionId);
       else $("memView").innerHTML = "<div class='empty'>尚无会话，请先发送一条消息</div>"; return;
     });
     return;
   }
-  fetch(debugUrl(`memory/${encodeURIComponent(curSession)}`)).then(r => r.json()).then(m => {
+  fetch(debugUrl(`memory/${encodeURIComponent(session)}`)).then(r => r.json()).then(m => {
+    if (tenant !== tenantSelect.value || (curSession && curSession !== session)) return;
     let html = "";
     if (m.session) {
       const tr = m.session.trip;
@@ -480,14 +521,14 @@ function loadMemory() {
   });
 }
 
-// ---------- 演示直链：?q=... 打开页面自动发送（用于演示/截图） ----------
+// ---------- 演示直链：?q=... 预填输入框 ----------
 const params = new URLSearchParams(location.search);
 const autoQ = params.get("q");
 const autoTab = params.get("tab");
 const autoTrace = params.get("trace");
 window.addEventListener("load", async () => {
+  if (autoQ && !$("input").value) $("input").value = autoQ;
   await loadHistory();
   if (autoTrace) { lastTraceId = autoTrace; loadTrace(autoTrace); }
   if (autoTab) switchTab(autoTab);
-  if (autoQ) { $("input").value = autoQ; send(); }
 });

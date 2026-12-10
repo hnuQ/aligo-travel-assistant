@@ -194,9 +194,15 @@ case "main" -> {
                                         : "政策问答：知识库条目已检索（见知识卡片）；");
                     }
                     if (userText.contains("approval_agent")) {
-                        bullets.append(hasFailure
-                                ? "出差申请：提交结果不确定或失败，请查询申请记录确认后再重试；"
-                                : "出差申请：审批单已提交，等待上级审批；");
+                        if (isApprovalQuery(q)) {
+                            bullets.append(hasFailure
+                                    ? "出差申请：记录查询未完成，请以失败提示为准；"
+                                    : "出差申请：记录已查询，见上方列表卡片；");
+                        } else {
+                            bullets.append(hasFailure
+                                    ? "出差申请：提交结果不确定或失败，请查询申请记录确认后再重试；"
+                                    : "出差申请：审批单已提交，等待上级审批；");
+                        }
                     }
                     if (userText.contains("info_query_agent")) {
                         bullets.append(hasFailure

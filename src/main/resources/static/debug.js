@@ -22,10 +22,11 @@ function loadList() {
         </div>
       </div>`).join("") : "<div class='empty'>暂无 Trace —— 去对话页发一条消息</div>";
   });
-  $("traceList").querySelectorAll(".trace-item").forEach(el => {
-    el.addEventListener("click", () => openTrace(decodeParam(el.dataset.trace), decodeParam(el.dataset.session)));
-  });
 }
+$("traceList").addEventListener("click", event => {
+  const item = event.target.closest(".trace-item");
+  if (item) openTrace(decodeParam(item.dataset.trace), decodeParam(item.dataset.session));
+});
 setInterval(loadList, 4000);
 
 function openTrace(id, sessionId) {

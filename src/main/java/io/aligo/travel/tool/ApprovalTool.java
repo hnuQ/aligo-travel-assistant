@@ -158,7 +158,7 @@ public class ApprovalTool {
                         || !identity.tenantId().equals(previous.get("tenantId"))) {
                     throw new IllegalStateException("幂等键归属冲突，拒绝返回其他身份的申请");
                 }
-                return toJson(Map.copyOf(previous));
+                return approvalCard(previous);
             }
             String id = "OA-" + String.format("%05d", SEQ.incrementAndGet());
             Map<String, Object> rec = new LinkedHashMap<>();
@@ -183,7 +183,7 @@ public class ApprovalTool {
                 REQUEST_KEYS.remove(requestKey, id);
                 throw e;
             }
-            return toJson(rec);
+            return approvalCard(rec);
         }
     }
 
@@ -192,11 +192,13 @@ public class ApprovalTool {
         requireIdentity(identity);
         ensureStorageReady();
         List<Map<String, Object>> records = new ArrayList<>();
-        for (Map<String, Object> record : REPO.values()) {
-            // 没有归属字段的旧记录不提供给任何用户，避免误判为公共数据。
-            if (identity.userId().equals(record.get("userId"))
-                    && identity.tenantId().equals(record.get("tenantId"))) {
-                records.add(Map.copyOf(record));
+        synchronized (REPO) {
+            for (Map<String, Object> record : REPO.values()) {
+                // 没有归属字段的旧记录不提供给任何用户，避免误判为公共数据。
+                if (identity.userId().equals(record.get("userId"))
+                        && identity.tenantId().equals(record.get("tenantId"))) {
+                    records.add(Map.copyOf(record));
+                }
             }
         }
         records.sort(Comparator.comparing(r -> String.valueOf(r.get("applyId")), Comparator.reverseOrder()));
@@ -251,9 +253,11 @@ public class ApprovalTool {
         }
     }
 
-    private static String toJson(Map<String, Object> rec) {
+    private static String approvalCard(Map<String, Object> record) {
+        Map<String, Object> card = new LinkedHashMap<>(record);
+        card.put("_card", "approval");
         try {
-            return OM.writeValueAsString(rec);
+            return OM.writeValueAsString(card);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("序列化出差申请失败", e);
         }

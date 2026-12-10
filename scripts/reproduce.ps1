@@ -55,6 +55,11 @@ function Get-ManagedProcess {
     return $proc
 }
 
+function Test-Ready([string]$BaseUrl, [int]$TimeoutSec) {
+    $response = Invoke-WebRequest ($BaseUrl + '/login') -TimeoutSec $TimeoutSec -MaximumRedirection 0
+    return $response.StatusCode -eq 200
+}
+
 if ($Action -eq 'Stop') {
     $proc = Get-ManagedProcess
     if ($proc) {
@@ -70,9 +75,8 @@ if ($Action -eq 'Status') {
     $proc = Get-ManagedProcess
     if (!$proc) { Write-Host '服务未在运行。'; exit 1 }
     $state = Get-Content -Raw -Encoding utf8 $stateFile | ConvertFrom-Json
-    $provider = Invoke-RestMethod ($state.baseUrl + '/api/debug/provider') -TimeoutSec 5
-    if ($provider.provider -ne 'mock') { throw '服务不是预期的 mock 模式。' }
-    Write-Host ('运行中，PID=' + $proc.Id + '，地址=' + $state.baseUrl + '，provider=mock')
+    if (!(Test-Ready $state.baseUrl 5)) { throw '服务登录页尚未就绪。' }
+    Write-Host ('运行中，PID=' + $proc.Id + '，地址=' + $state.baseUrl)
     exit 0
 }
 
@@ -125,20 +129,26 @@ if ($Action -eq 'Build') {
     if (!(Test-Path -LiteralPath $jar)) { throw 'Maven 未生成预期 JAR。' }
     Save-Json $buildFile @{ jar = $jar; sha256 = (Get-FileHash $jar).Hash; java = $javaDir; maven = $mavenVersion; builtUtc = [DateTime]::UtcNow.ToString('o') }
     Write-Host ('源码构建成功：' + $jar)
-    Write-Host '项目没有自动化单元测试；请继续运行 verify.ps1 验收真实接口流程。'
+    Write-Host '已运行 Maven 测试；可继续运行 verify.ps1 验收真实接口流程。'
     exit 0
 }
 
 $proc = Get-ManagedProcess
 if ($proc) {
     $state = Get-Content -Raw -Encoding utf8 $stateFile | ConvertFrom-Json
-    $provider = Invoke-RestMethod ($state.baseUrl + '/api/debug/provider') -TimeoutSec 5
-    if ($provider.provider -ne 'mock') { throw '已记录服务不是预期的 mock 模式。' }
+    if (!(Test-Ready $state.baseUrl 5)) { throw '已记录服务的登录页尚未就绪。' }
     Write-Host ('服务已在运行：' + $state.baseUrl + '，PID=' + $proc.Id)
     exit 0
 }
-$listeners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
-if ($listeners.Count -gt 0) { throw ('端口 ' + $Port + ' 已被占用。用 -Port 指定其他端口，不自动终止现有进程。') }
+$portCheck = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port)
+try {
+    $portCheck.ExclusiveAddressUse = $true
+    $portCheck.Start()
+} catch {
+    throw ('无法监听本地端口 ' + $Port + '。可用 -Port 指定其他端口。' + $_.Exception.Message)
+} finally {
+    $portCheck.Stop()
+}
 $javaDir = Find-Java
 $java = Join-Path $javaDir 'bin\java.exe'
 $jar = Join-Path $repo 'target\aligo-travel-agent-1.0.0.jar'
@@ -160,9 +170,8 @@ for ($attempt = 0; $attempt -lt 45; $attempt++) {
     $proc.Refresh()
     if ($proc.HasExited) { throw ('Java 启动失败，日志：' + $stderr + ' / ' + $stdout) }
     try {
-        $provider = Invoke-RestMethod ($baseUrl + '/api/debug/provider') -TimeoutSec 2
-        if ($provider.provider -eq 'mock') {
-            Write-Host ('启动成功：' + $baseUrl + '/chat.html，PID=' + $proc.Id)
+        if (Test-Ready $baseUrl 2) {
+            Write-Host ('启动成功：' + $baseUrl + '/login，PID=' + $proc.Id)
             Write-Host ('审批演示数据：' + (Join-Path $runtime 'data\approvals.json'))
             exit 0
         }
