@@ -1,0 +1,30 @@
+# 便携工具、依赖缓存、隔离构建、日志和本地演示数据。
+.local-repro/
+
+# Maven构建产物
+/target/
+/smoke/
+
+# 本地运行数据、浏览器配置和临时文件
+/data/
+/chrome_headless_profile/
+/.shots/
+/NUL
+/$null
+
+# 本地环境与凭证
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+.claude/settings.local.json
+
+# 系统与编辑器杂项
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp
