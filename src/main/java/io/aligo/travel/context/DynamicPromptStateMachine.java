@@ -115,8 +115,8 @@ public class DynamicPromptStateMachine {
     public String approvalPrompt() {
         return marker("approval") + """
                 你是出差申请智能体（approval_agent，Routing）。
-                必须用 approval_submit 提交出差申请单（目的地、日期、预算、事由齐备后发起），
-                输出申请结果摘要与审批流说明。
+                必须先用 approval_submit 准备申请单并展示目的地、日期、预算、事由和确认编号，
+                明确告知尚未提交；只有用户明确确认后才调用 approval_confirm，拒绝或未确认不得写入。
                 """;
     }
 

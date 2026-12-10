@@ -282,7 +282,7 @@ public class OrchestratorService {
                             FlowTracer tracer, TaskCollector collector, MemoryStack stack,
                             TripState trip, EventSink sink, String idempotencyKey) {
         boolean hasHandoff = decision.targets.stream().anyMatch(t -> t.mode() == Mode.HANDOFF);
-        List<Map<String, String>> subResults = new ArrayList<>();
+        List<SubAgentResult> subResults = new ArrayList<>();
         String handoffText = "";
 
         for (Target t : decision.targets) {
@@ -297,27 +297,27 @@ public class OrchestratorService {
                     t.agentKey(), t.agentName(), prompt,
                     decision.rewrittenQuery, 1, null, session, tracer, collector, stack, trip,
                     sink, true, idempotencyKey));
-            subResults.add(Map.of("agentName", t.agentName(), "text", res.text(),
-                    "failed", String.valueOf(res.failed())));
+            subResults.add(res.failed()
+                    ? SubAgentResult.failure(t.agentKey(), t.agentName(), res.cardTypes(),
+                            res.text(), res.failureReason())
+                    : SubAgentResult.success(t.agentKey(), t.agentName(), res.cardTypes(), res.text()));
             if (t.mode() == Mode.HANDOFF) {
                 handoffText = res.text();
             }
         }
 
         if (hasHandoff && decision.targets.size() == 1) {
-            // 单个 Handoffs：子智能体接管本轮，直接输出最终回答
+            // 单个 Handoffs：子智能体接管本轮，直接输出最终回答。
             return handoffText;
         }
-        // 单 Routing 或混合多意图：全部子结果回流主规划智能体汇总，避免丢结果
-        StringBuilder sb = new StringBuilder("原计划请求：").append(query).append("\n\n子智能体结果汇总：\n");
-        for (Map<String, String> r : subResults) {
-            sb.append("- ").append(r.get("agentName"))
-                    .append(" status=").append(r.get("failed"))
-                    .append(" 结果：\n").append(r.get("text")).append("\n\n");
-        }
+        // 单 Routing 或混合多意图：结构化结果回流，失败只影响对应子任务。
+        Map<String, Object> summaryInput = new LinkedHashMap<>();
+        summaryInput.put("query", query);
+        summaryInput.put("results", subResults);
         AgentRun main = runAgent(new AgentRun(
                 "main", "main_plan_agent", dsp.mainPlanPrompt(decision),
-                sb.toString(), 0, null, session, tracer, collector, stack, trip, sink, true, null));
+                writeJson(summaryInput), 0, null, session, tracer, collector, stack, trip,
+                sink, true, null));
         return main.text();
     }
 
@@ -340,7 +340,9 @@ public class OrchestratorService {
         final boolean streamText;
         final String idempotencyKey;
         boolean failed;
+        String failureReason;
         String finalText = "";
+        List<String> cardTypes = new ArrayList<>();
 
         AgentRun(String agentKey, String agentName, String sysPrompt, String input,
                  int plannedLevel, String parentSpanKey, SessionRow session,
@@ -377,6 +379,8 @@ public class OrchestratorService {
         boolean streamText() { return streamText; }
         String idempotencyKey() { return idempotencyKey; }
         boolean failed() { return failed; }
+        String failureReason() { return failureReason; }
+        List<String> cardTypes() { return List.copyOf(cardTypes); }
         String text() { return finalText; }
     }
 
@@ -481,7 +485,9 @@ public class OrchestratorService {
                         ? resultMsg[0].getTextContent() : "";
         spec.finalText = text;
         spec.failed = failed[0] || hook.failed();
-        String agentError = failed[0] ? failureMessage[0] : hook.failureMessage();
+        spec.failureReason = failed[0] ? failureMessage[0] : hook.failureMessage();
+        spec.cardTypes = hook.cardTypes();
+        String agentError = spec.failureReason;
         if (spec.failed && text.isBlank()) {
             text = agentError == null ? "智能体执行失败" : "本次操作未完成：" + agentError;
             spec.finalText = text;
@@ -493,6 +499,14 @@ public class OrchestratorService {
         } finally {
             // 模型、Hook或SSE发送异常时也必须恢复对话栈，避免污染同一会话的后续调用。
             spec.stack().pop();
+        }
+    }
+
+    private String writeJson(Object value) {
+        try {
+            return om.writeValueAsString(value);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("序列化子智能体汇总结果失败", e);
         }
     }
 

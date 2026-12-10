@@ -104,15 +104,32 @@ try {
     $null = Run-Chat '政策问答' '差旅报销标准是什么' 'slow' @('kb')
     $approvalQuery = '为我提申请：2027/1/3去武汉出差，预算800，事由为本地复现验收'
     $approvalRequestId = [guid]::NewGuid().ToString('N')
-    $approvalEvents = Run-Chat '提交演示申请' $approvalQuery 'fast' @('approval') -RequestId $approvalRequestId
-    $approval = @($approvalEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
+    $approvalEvents = Run-Chat '准备演示申请' $approvalQuery 'fast' @('approval_confirmation') -RequestId $approvalRequestId
+    $approvalCards = @($approvalEvents | Where-Object type -eq 'card' | ForEach-Object { $_.data.data })
+    Assert (@($approvalCards | Where-Object { $_.destination -eq '武汉' -and $_.date -eq '2027-01-03' -and $_.budget -eq '800' -and $_.reason }).Count -eq 1) '待确认卡片未完整展示目的地、日期、预算和事由。'
+    Assert ($approvalCards[0].status -match '尚未提交') '待确认卡片状态不正确。'
+    $confirmationId = $approvalCards[0].confirmationId
+    $beforeConfirm = Run-Chat '确认前查询申请' '查询所有出差申请记录' 'slow' @('approval_list')
+    $beforeList = @($beforeConfirm | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
+    $beforeIds = @($beforeList.records | ForEach-Object { $_.applyId })
+    Assert ($beforeList.count -eq @($beforeIds | Select-Object -Unique).Count) '申请记录列表包含重复编号。'
+    $unconfirmedText = ($approvalEvents | Where-Object type -eq 'text' | ForEach-Object { $_.data.delta }) -join ''
+    Assert ($unconfirmedText -match '尚未提交') '准备申请时缺少未提交说明。'
+    $confirmEvents = Run-Chat '确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval')
+    $approval = @($confirmEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
+    $repeatEvents = Run-Chat '重复确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval')
+    $repeatApproval = @($repeatEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
+    Assert ($repeatApproval.applyId -eq $approval.applyId) '重复确认生成了不同申请单。'
     $listEvents = Run-Chat '查询申请记录' '查询所有出差申请记录' 'slow' @('approval_list')
     $list = @($listEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
     Assert ($approval.applyId -in @($list.records | ForEach-Object { $_.applyId })) '提交的申请未出现在列表中。'
+    $afterIds = @($list.records | ForEach-Object { $_.applyId })
+    Assert ($afterIds.Count -eq @($afterIds | Select-Object -Unique).Count) '重复确认生成了多条申请记录。'
+    Assert (@($afterIds | Where-Object { $_ -notin $beforeIds }).Count -eq 1) '确认流程应只新增一笔申请记录。'
     $listText = ($listEvents | Where-Object type -eq 'text' | ForEach-Object { $_.data.delta }) -join ''
     Assert ($listText -match '记录已查询' -and $listText -notmatch '审批单已提交') '查询记录时汇总误报申请已提交。'
     $memory = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $sessionId) -TimeoutSec 10 -WebSession $webSession }
-    Assert (@($memory.turns).Count -ge 6) '会话轮次未写回。'
+    Assert (@($memory.turns).Count -ge 10) '会话轮次未写回。'
     $eval = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/eval/intent') -TimeoutSec 10 -WebSession $webSession }
     Assert ($eval.total -eq 10) '内置车道演示评测未返回 10 条用例。'
     if ($Restart) {
@@ -128,9 +145,9 @@ try {
         $persistEvents = Run-Chat '重启后查询申请' '查询所有出差申请记录' 'slow' @('approval_list')
         $persistList = @($persistEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
         Assert ($approval.applyId -in @($persistList.records | ForEach-Object { $_.applyId })) '重启后申请记录丢失。'
-        $retryEvents = Run-Chat '重启后重试审批' $approvalQuery 'fast' @('approval') -RequestId $approvalRequestId
+        $retryEvents = Run-Chat '重启后重试验收' ('确认 ' + $confirmationId) 'fast' @('approval') -RequestId $approvalRequestId
         $retry = @($retryEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'approval' })[0].data.data
-        Assert ($retry.applyId -eq $approval.applyId) '重启后使用同一请求编号生成了新申请。'
+        Assert ($retry.applyId -eq $approval.applyId) '重启后重试确认生成了新申请。'
     }
     $report = @{ status = 'PASS'; checkedUtc = [DateTime]::UtcNow.ToString('o'); baseUrl = $BaseUrl; sessionId = $sessionId; approvalId = $approval.applyId; cases = @($results.ToArray()); note = '验证 Mock 端到端流程；内置 v1 为模拟对照，不证明真实模型准确率。' }
     $report.restartChecked = [bool]$Restart

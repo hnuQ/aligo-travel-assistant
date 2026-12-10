@@ -359,6 +359,24 @@ function renderCard(parent, data) {
   } else if (type === "approval_list") {
     var rowsHtml = rows(data.records, r => `<tr><td>${e(r && r.applyId)}</td><td>${e(r && r.destination)}</td><td>${e(r && r.date)}</td><td>${e(r && r.budget)}</td><td class="ok">${e(r && r.status)}</td></tr>`);
     el.innerHTML = `<div class="t">📂 出差申请记录 · 共 ${e(data.count)} 条</div>` + (rowsHtml ? "<table><tr><th>单号</th><th>目的地</th><th>日期</th><th>预算</th><th>状态</th></tr>" + rowsHtml + "</table>" : "<div class=\"kv\"><div>暂无申请记录</div></div>");
+  } else if (type === "approval_confirmation") {
+    el.innerHTML = `<div class="t">📝 出差申请待确认</div><table>
+      <tr><td>目的地</td><td>${e(data.destination)}</td></tr>
+      <tr><td>日期</td><td>${e(data.date)}</td></tr>
+      <tr><td>预算</td><td>${e(data.budget)}</td></tr>
+      <tr><td>事由</td><td>${e(data.reason)}</td></tr>
+      <tr><td>确认编号</td><td>${e(data.confirmationId)}</td></tr>
+      <tr><td>状态</td><td>${e(data.status)}</td></tr></table>
+      <div class="kv"><div>请在 ${e(data.expiresInSeconds)} 秒内核对并确认；修改参数后需重新确认。</div></div>
+      <button class="order" data-confirmation-id="${e(data.confirmationId)}">确认提交</button>`;
+    const confirmBtn = el.querySelector("button[data-confirmation-id]");
+    confirmBtn.addEventListener("click", () => {
+      if (es || confirmBtn.disabled) return;
+      $("input").value = "确认 " + confirmBtn.dataset.confirmationId;
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "等待确认结果…";
+      send();
+    });
   } else if (type === "approval") {
     el.innerHTML = `<div class="t">📋 出差申请单</div><table>
       <tr><td>申请单号</td><td>${e(data.applyId)}</td></tr>
