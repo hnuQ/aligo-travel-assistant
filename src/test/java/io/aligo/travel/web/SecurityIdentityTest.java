@@ -1,7 +1,9 @@
 package io.aligo.travel.web;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -14,6 +16,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import io.aligo.travel.agent.OrchestratorService;
 import io.aligo.travel.config.SecurityConfig;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
@@ -60,6 +64,12 @@ class SecurityIdentityTest {
 
     @Test
     void chatIdentityComesFromAuthenticationNotUserIdParameter() throws Exception {
+        CountDownLatch invoked = new CountDownLatch(1);
+        doAnswer(invocation -> {
+            invoked.countDown();
+            return null;
+        }).when(orchestrator).handle(any(), any());
+
         mvc.perform(get("/api/chat/stream")
                         .with(user("authenticated-user").roles("USER"))
                         .param("sessionId", "session-1")
@@ -68,6 +78,7 @@ class SecurityIdentityTest {
                         .param("userId", "victim-user")
                         .param("requestId", "request-1"))
                 .andExpect(status().isOk());
+        assertTrue(invoked.await(5, TimeUnit.SECONDS), "聊天后台任务未调用编排器");
         verify(orchestrator).handle(eq(new OrchestratorService.ChatRequest(
                 "session-1", "authenticated-user", "tenant-demo", "杭州天气怎么样", "request-1")), any());
     }
