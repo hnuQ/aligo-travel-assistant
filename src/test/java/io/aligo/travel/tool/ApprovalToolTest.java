@@ -8,9 +8,22 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.aligo.travel.agent.OrchestratorService;
+import io.aligo.travel.agent.OrchestratorService.ChatRequest;
+import io.aligo.travel.agent.PromptStore;
+import io.aligo.travel.agent.SubAgentFactory;
+import io.aligo.travel.config.TravelProperties;
+import io.aligo.travel.context.DynamicPromptStateMachine;
+import io.aligo.travel.context.MemorySharingPolicy;
 import io.aligo.travel.context.RequestIdentity;
+import io.aligo.travel.context.SessionMemoryManager;
+import io.aligo.travel.intent.IntentClassifier;
+import io.aligo.travel.model.ModelFactory;
+import io.aligo.travel.observe.FlowTracer;
+import io.aligo.travel.rag.KnowledgeBaseService;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -44,6 +57,53 @@ class ApprovalToolTest {
         assertEquals("approval", first.path("_card").asText());
         assertEquals(first.get("applyId"), second.get("applyId"));
         assertEquals(1, approvals().size());
+    }
+
+    @Test
+    void explicitRejectionInChatDoesNotWriteApproval() {
+        ApprovalTool tool = new ApprovalTool(store());
+        ModelFactory models = new ModelFactory(new TravelProperties());
+        SessionMemoryManager memory = new SessionMemoryManager();
+        SubAgentFactory agents = new SubAgentFactory(models, new TravelTools(), new ItineraryCardTool(),
+                new KnowledgeBaseService.KnowledgeTool(new KnowledgeBaseService()), tool);
+        OrchestratorService chat = new OrchestratorService(new IntentClassifier(), new DynamicPromptStateMachine(),
+                new MemorySharingPolicy(memory), memory, agents, models, new FlowTracer.Store(), new PromptStore());
+
+        String sessionId = "rejection-session";
+        String userId = "demo-user";
+        String tenantId = "tenant-demo";
+        List<String> events = new ArrayList<>();
+        List<JsonNode> cards = new ArrayList<>();
+        ObjectMapper mapper = new ObjectMapper();
+        OrchestratorService.EventSink sink = (type, payload) -> {
+            events.add(type);
+            if ("card".equals(type)) {
+                cards.add(mapper.valueToTree(payload).path("data"));
+            }
+        };
+
+        chat.handle(new ChatRequest(sessionId, userId, tenantId,
+                "为我提申请：2027/1/3去武汉出差，预算800，事由为项目验收", "prepare"), sink);
+        assertTrue(events.contains("done"), "准备申请应正常完成");
+        assertEquals(1, cards.size());
+        assertEquals("approval_confirmation", cards.get(0).path("_card").asText());
+        String confirmationId = cards.get(0).path("confirmationId").asText();
+        assertFalse(confirmationId.isBlank());
+        assertFalse(Files.exists(store()), "准备申请不应写入记录");
+
+        events.clear();
+        cards.clear();
+        chat.handle(new ChatRequest(sessionId, userId, tenantId,
+                "拒绝确认 " + confirmationId, "reject"), sink);
+
+        assertTrue(events.contains("done"), "拒绝请求应正常完成");
+        assertFalse(events.contains("error") || events.contains("warn"), "拒绝请求应正常处理");
+        assertFalse(cards.stream().anyMatch(card -> "approval".equals(card.path("_card").asText())),
+                "拒绝后不能返回已提交的审批卡");
+        assertFalse(Files.exists(store()), "明确拒绝后不得写入审批文件");
+        RequestIdentity identity = new RequestIdentity(userId, tenantId, sessionId, "list");
+        assertEquals(0, json(tool.approval_list(identity)).path("count").asInt(-1),
+                "明确拒绝后审批列表应为空");
     }
 
     @Test
