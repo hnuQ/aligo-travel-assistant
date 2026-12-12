@@ -19,8 +19,21 @@ public class DynamicPromptStateMachine {
 
     // ------------------------------------------------------------------ 状态更新
 
+    /** 审批操作只使用本轮申请信息，不读取或修改行程草稿。 */
+    static boolean isApprovalRequest(String query) {
+        if (query == null) {
+            return false;
+        }
+        String text = query.trim();
+        return text.matches("确认\\s+CONF-\\S+")
+                || text.contains("申请") || text.contains("提单") || text.contains("审批");
+    }
+
     /** 本轮 query 的槽位写入会话状态机；要素齐备自动进入 PLAN 阶段。 */
     public void updateSlots(SessionMemoryManager.TripState trip, String query) {
+        if (isApprovalRequest(query)) {
+            return;
+        }
         var slots = SlotExtractor.extract(query, LocalDate.now(ZoneId.of("Asia/Shanghai")));
         if (slots.get("departure") != null) {
             trip.departure = slots.get("departure");
@@ -37,6 +50,28 @@ public class DynamicPromptStateMachine {
         if (trip.destination != null && trip.date != null) {
             trip.stage = "PLAN";
         }
+    }
+
+    /** 给真实模型和Mock补齐本轮未明确给出的槽位；本轮明确值优先。 */
+    public String enrichQuery(String query, SessionMemoryManager.TripState trip) {
+        if (isApprovalRequest(query)) {
+            return query;
+        }
+        var current = SlotExtractor.extract(query, LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        StringBuilder enriched = new StringBuilder(query);
+        if (trip.departure != null && current.get("departure") == null) {
+            enriched.append("（沿用出发城市：").append(trip.departure).append("）");
+        }
+        if (trip.destination != null && current.get("destination") == null) {
+            enriched.append("（沿用目的地：").append(trip.destination).append("）");
+        }
+        if (trip.date != null && current.get("date") == null) {
+            enriched.append("（绝对日期：").append(trip.date).append("，不得改写为其他日期）");
+        }
+        if (trip.budget != null && current.get("budget") == null) {
+            enriched.append("（预算：").append(trip.budget).append("元）");
+        }
+        return enriched.toString();
     }
 
     // ------------------------------------------------------------------ 基词

@@ -31,7 +31,10 @@ public final class SlotExtractor {
 
     private static final String CITY_PATTERN = String.join("|", CITIES);
     private static final Pattern ROUTE_ARROW =
-            Pattern.compile("(" + CITY_PATTERN + ")(?:到|去|→|->|往|飞)(" + CITY_PATTERN + ")");
+            Pattern.compile("(" + CITY_PATTERN + ")\\s*(?:到|去|→|->|往|飞)\\s*(" + CITY_PATTERN + ")");
+    private static final Pattern DEPARTURE = Pattern.compile(
+            "(?:沿用出发城市：|出发地(?:改为|改成|是|为|[:：])?|从)\\s*(" + CITY_PATTERN + ")|(" + CITY_PATTERN + ")出发");
+    private static final Pattern DESTINATION = Pattern.compile("沿用目的地：\\s*(" + CITY_PATTERN + ")");
     private static final Pattern DATE_EXPLICIT = Pattern.compile("((?:19|20)\\d{2})[年\\-/](\\d{1,2})[月\\-/](\\d{1,2})日?");
     private static final Pattern DATE_MD = Pattern.compile("(\\d{1,2})月(\\d{1,2})日");
 
@@ -48,18 +51,31 @@ public final class SlotExtractor {
             dep = m.group(1);
             dst = m.group(2);
         } else {
-            for (String city : CITIES) {
-                if (!query.contains(city)) {
-                    continue;
-                }
-                if (dst == null || query.indexOf(city) > query.indexOf(dst)) {
-                    dst = city;
+            Matcher departure = DEPARTURE.matcher(query);
+            if (departure.find()) {
+                dep = departure.group(1) != null ? departure.group(1) : departure.group(2);
+                query = departure.replaceFirst("");
+            }
+            Matcher recoveredDestination = DESTINATION.matcher(query);
+            if (recoveredDestination.find()) {
+                dst = recoveredDestination.group(1);
+            } else {
+                for (String city : CITIES) {
+                    if (!query.contains(city)) {
+                        continue;
+                    }
+                    if (dst == null || query.indexOf(city) > query.indexOf(dst)) {
+                        dst = city;
+                    }
                 }
             }
         }
 
         String date = null;
-        if (query.contains("大后天")) {
+        Matcher absolute = Pattern.compile("绝对日期：\\s*((?:19|20)\\d{2}-\\d{2}-\\d{2})").matcher(query);
+        if (absolute.find()) {
+            date = absolute.group(1);
+        } else if (query.contains("大后天")) {
             date = today.plusDays(3).format(DATE_FMT);
         } else if (query.contains("后天")) {
             date = today.plusDays(2).format(DATE_FMT);
@@ -95,7 +111,7 @@ public final class SlotExtractor {
         if (bm.find()) {
             return bm.group(1);
         }
-        Matcher bp = Pattern.compile("预算\\s*(?:为|[:：])?\\s*(\\d+(?:\\.\\d+)?)").matcher(query);
+        Matcher bp = Pattern.compile("预算\\s*(?:改为|调整为|改成|为|[:：])?\\s*(\\d+(?:\\.\\d+)?)").matcher(query);
         return bp.find() ? bp.group(1) : null;
     }
 

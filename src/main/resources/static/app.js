@@ -69,6 +69,12 @@ async function loadHistory() {
   const session = curSession;
   try {
     const r = await fetch(debugUrl(`memory/${encodeURIComponent(session)}`));
+    if (version !== historyVersion || session !== curSession || es) return;
+    if (r.status === 403 || r.status === 404) {
+      localStorage.removeItem(sessionKey(tenantSelect.value));
+      curSession = "";
+      return;
+    }
     if (!r.ok) throw new Error("历史加载失败（HTTP " + r.status + "）");
     const m = await r.json();
     if (version !== historyVersion || session !== curSession || es) return;
@@ -78,7 +84,7 @@ async function loadHistory() {
     chat.innerHTML = "";
     const last = { el: null };
     msgs.forEach(x => {
-      if (x.role === "user") { addMsg("user", x.text, ""); }
+      if (x.role === "user") { addMsg("user", x.text, ""); last.el = null; }
       else if (x.role === "assistant") {
         if (!last.el || last.el.agentKey !== x.agent) {
           const a = addMsg("assistant", "", agentDisplayName(x.agent || "artisan"));
@@ -86,15 +92,29 @@ async function loadHistory() {
         }
         if (x.text) last.el.textEl.textContent += x.text;
         (x.cards || []).forEach(cardJson => {
-          try { renderCard(last.el.bodyEl, JSON.parse(cardJson)); }
+          try { renderCard(last.el.bodyEl, JSON.parse(cardJson), { historical: true }); }
           catch (e) { var c = document.createElement("div"); c.className="card"; c.textContent=cardJson; last.el.bodyEl.appendChild(c); }
         });
       }
     });
+    if (m.itineraryDraft && last.el) {
+      try {
+        const draft = typeof m.itineraryDraft === "string" ? JSON.parse(m.itineraryDraft) : m.itineraryDraft;
+        if (draft && draft._card === "itinerary") {
+          const turns = m.turns || [];
+          const latest = turns[turns.length - 1];
+          const parent = latest?.agents?.includes("itinerary_planning_agent") ? last.el.bodyEl : chat;
+          renderCard(parent, draft, { historical: true });
+        }
+      } catch (err) { console.warn("历史行程草稿解析失败", err); }
+    }
     curAgentMsg = last.el;
     chat.scrollTop = chat.scrollHeight;
   } catch (err) {
-    if (version === historyVersion && session === curSession) console.warn(err);
+    if (version === historyVersion && session === curSession) {
+      console.warn(err);
+      addMsg("assistant", "历史会话读取失败，请稍后刷新重试。", "");
+    }
   }
 }
 
@@ -327,7 +347,7 @@ function flushType() {
 }
 
 // ---------- 卡片渲染 ----------
-function renderCard(parent, data) {
+function renderCard(parent, data, options = {}) {
   if (!data || typeof data !== "object") return;
   const type = data._card;
   const el = document.createElement("div");
@@ -361,7 +381,8 @@ function renderCard(parent, data) {
       ${data.hotelPrice == null ? "" : `<span class="price">¥${e(data.hotelPrice)}/晚</span>`}${quote(data.hotelQuote)}</div>
       <div>机票与住宿预估合计 <b class="price">${data.totalEstimate == null ? "待核实" : "¥" + e(data.totalEstimate)}</b></div></div>` +
       (issues ? `<ul>${issues}</ul>` : "") +
-      (data.ready === true ? `<button class="order" onclick="this.textContent='已下单（演示）';this.disabled=true">一键下单（演示）</button>` : "");
+      (options.historical ? `<div class="src">历史报价 · 待复核，请修改条件后重新查询</div>` : "") +
+      (!options.historical && data.ready === true ? `<button class="order" onclick="this.textContent='已下单（演示）';this.disabled=true">一键下单（演示）</button>` : "");
   } else if (type === "approval_list") {
     var rowsHtml = rows(data.records, r => `<tr><td>${e(r && r.applyId)}</td><td>${e(r && r.destination)}</td><td>${e(r && r.date)}</td><td>${e(r && r.budget)}</td><td class="ok">${e(r && r.status)}</td></tr>`);
     el.innerHTML = `<div class="t">📂 出差申请记录 · 共 ${e(data.count)} 条</div>` + (rowsHtml ? "<table><tr><th>单号</th><th>目的地</th><th>日期</th><th>预算</th><th>状态</th></tr>" + rowsHtml + "</table>" : "<div class=\"kv\"><div>暂无申请记录</div></div>");

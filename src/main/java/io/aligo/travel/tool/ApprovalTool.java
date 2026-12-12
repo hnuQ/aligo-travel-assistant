@@ -52,7 +52,7 @@ public class ApprovalTool {
         this(Path.of("data", "approvals.json"));
     }
 
-    ApprovalTool(Path store) {
+    public ApprovalTool(Path store) {
         this.store = store.toAbsolutePath().normalize();
         this.tempStore = store.resolveSibling(store.getFileName() + ".tmp");
         load();

@@ -1,6 +1,8 @@
 param([string]$BaseUrl = '', [switch]$Restart)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $repo = Split-Path $PSScriptRoot -Parent
 $localRoot = Join-Path $repo '.local-repro'
 $stateFile = Join-Path $localRoot 'server.json'
@@ -57,6 +59,25 @@ function Connect-Demo {
     return $demo
 }
 
+function Get-Csrf {
+    $page = Invoke-LocalRequest { Invoke-WebRequest ($BaseUrl + '/login') -TimeoutSec 10 -WebSession $webSession }
+    $token = [regex]::Match($page.Content, 'name="_csrf"[^>]*\svalue="([^"]+)"').Groups[1].Value
+    Assert $token '登录页缺少 CSRF 令牌。'
+    return $token
+}
+
+function Assert-HttpStatus([int]$Expected, [scriptblock]$Request, [string]$Message) {
+    try {
+        & $Request | Out-Null
+        $actual = 200
+    } catch {
+        $response = $_.Exception.Response
+        if (!$response) { throw }
+        $actual = [int]$response.StatusCode
+    }
+    Assert ($actual -eq $Expected) ($Message + '，期望 HTTP ' + $Expected + '，实际 ' + $actual + '。')
+}
+
 function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards,
                   [string]$Tenant = 'tenant-alibaba', [string]$ChatSession = $sessionId,
                   [string]$RequestId = [guid]::NewGuid().ToString('N')) {
@@ -74,7 +95,7 @@ function Run-Chat([string]$Name, [string]$Query, [string]$Lane, [string[]]$Cards
     Assert ($done.Count -eq 1) ($Name + '：没有唯一 done 事件。')
     Assert ($done[0].data.lane -eq $Lane) ($Name + '：车道不符。')
     $actualCards = @($events | Where-Object type -eq 'card' | ForEach-Object { $_.data.data._card })
-    foreach ($card in $Cards) { Assert ($card -in $actualCards) ($Name + '：缺少卡片 ' + $card) }
+    foreach ($card in $Cards) { Assert ($card -in $actualCards) ($Name + '：缺少卡片 ' + $card + '：' + ($events | ConvertTo-Json -Depth 10 -Compress)) }
     $traceId = $done[0].data.traceId
     $trace = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/trace/' + $traceId + '?tenantId=' + $Tenant) -TimeoutSec 10 -WebSession $webSession }
     Assert (@($trace.spans).Count -gt 0) ($Name + '：Trace 没有 span。')
@@ -94,20 +115,34 @@ try {
         $page = Invoke-LocalRequest { Invoke-WebRequest ($BaseUrl + $path) -TimeoutSec 10 -WebSession $webSession }
         Assert ($page.StatusCode -eq 200) ('页面/资源失败：' + $path)
     }
-    $null = Run-Chat '快车道规划' '为我规划行程：明天杭州到上海出差，预算800' 'fast' @('flight', 'hotel', 'weather', 'itinerary')
+    if ($Restart) {
+        $restartSessionId = 'repro-restart-' + [guid]::NewGuid().ToString('N')
+        $initialEvents = Run-Chat '快车道规划' '为我规划行程：2027/1/3杭州到上海出差，预算5000' 'fast' @('flight', 'hotel', 'weather', 'itinerary') -ChatSession $restartSessionId
+        $initialItinerary = ($initialEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'itinerary' }).data.data
+        Assert ($initialItinerary.date -eq '2027-01-03') '行程卡片日期未转成 ISO 格式。'
+        $otherSessionId = 'repro-other-' + [guid]::NewGuid().ToString('N')
+        $null = Run-Chat '第二租户独立会话' '查一下北京明天的天气' 'slow' @('weather') -Tenant 'tenant-demo' -ChatSession $otherSessionId
+    } else {
+        $null = Run-Chat '快车道规划' '为我规划行程：明天杭州到上海出差，预算800' 'fast' @('flight', 'hotel', 'weather', 'itinerary')
+    }
     $dateEvents = Run-Chat '斜线日期规划' '为我规划行程：2027/1/3杭州到上海出差，预算800' 'fast' @('itinerary')
     $itinerary = ($dateEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'itinerary' }).data.data
     Assert ($itinerary.date -eq '2027-01-03') '行程卡片日期未转成 ISO 格式。'
     $null = Run-Chat '慢车道多意图' '后天去北京出差，看看机票和酒店，顺便说下住宿报销标准' 'slow' @('flight', 'hotel', 'itinerary', 'kb')
     $null = Run-Chat '天气查询' '查一下北京明天的天气' 'slow' @('weather')
-    $null = Run-Chat '第二租户独立会话' '查一下北京明天的天气' 'slow' @('weather') 'tenant-demo' ('repro-' + [guid]::NewGuid().ToString('N'))
-    $null = Run-Chat '政策问答' '差旅报销标准是什么' 'slow' @('kb')
+    if (!$Restart) {
+        $null = Run-Chat '第二租户独立会话' '查一下北京明天的天气' 'slow' @('weather') 'tenant-demo' ('repro-' + [guid]::NewGuid().ToString('N'))
+    }
+    $policyEvents = Run-Chat '政策问答' '差旅报销标准是什么' 'slow' @('kb')
+    Assert (@($policyEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'itinerary' }).Count -eq 0) '政策问答不应重新生成行程草稿。'
     $approvalQuery = '为我提申请：2027/1/3去武汉出差，预算800，事由为本地复现验收'
+    $approvalSessionId = 'repro-approval-' + [guid]::NewGuid().ToString('N')
     $approvalRequestId = [guid]::NewGuid().ToString('N')
-    $approvalEvents = Run-Chat '准备演示申请' $approvalQuery 'fast' @('approval_confirmation') -RequestId $approvalRequestId
+    $confirmRequestId = [guid]::NewGuid().ToString('N')
+    $approvalEvents = Run-Chat '准备演示申请' $approvalQuery 'fast' @('approval_confirmation') -ChatSession $approvalSessionId -RequestId $approvalRequestId
     $approvalCards = @($approvalEvents | Where-Object type -eq 'card' | ForEach-Object { $_.data.data })
-    Assert (@($approvalCards | Where-Object { $_.destination -eq '武汉' -and $_.date -eq '2027-01-03' -and $_.budget -eq '800' -and $_.reason }).Count -eq 1) '待确认卡片未完整展示目的地、日期、预算和事由。'
-    Assert ($approvalCards[0].status -match '尚未提交') '待确认卡片状态不正确。'
+    Assert (@($approvalCards | Where-Object { $_.destination -eq '武汉' -and $_.date -eq '2027-01-03' -and $_.budget -eq '800' -and $_.reason }).Count -eq 1) ('待确认卡片未完整展示目的地、日期、预算和事由：' + (@($approvalCards) | ConvertTo-Json -Depth 8 -Compress))
+    Assert (@($approvalCards | Where-Object { $_.status -match '尚未提交' }).Count -eq 1) ('待确认卡片状态不正确：' + (@($approvalCards) | ConvertTo-Json -Depth 8 -Compress))
     $confirmationId = $approvalCards[0].confirmationId
     $beforeConfirm = Run-Chat '确认前查询申请' '查询所有出差申请记录' 'slow' @('approval_list')
     $beforeList = @($beforeConfirm | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
@@ -115,9 +150,9 @@ try {
     Assert ($beforeList.count -eq @($beforeIds | Select-Object -Unique).Count) '申请记录列表包含重复编号。'
     $unconfirmedText = ($approvalEvents | Where-Object type -eq 'text' | ForEach-Object { $_.data.delta }) -join ''
     Assert ($unconfirmedText -match '尚未提交') '准备申请时缺少未提交说明。'
-    $confirmEvents = Run-Chat '确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval')
+    $confirmEvents = Run-Chat '确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval') -ChatSession $approvalSessionId -RequestId $confirmRequestId
     $approval = @($confirmEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
-    $repeatEvents = Run-Chat '重复确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval')
+    $repeatEvents = Run-Chat '重复确认演示申请' ('确认 ' + $confirmationId) 'fast' @('approval') -ChatSession $approvalSessionId -RequestId $confirmRequestId
     $repeatApproval = @($repeatEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval' })[0].data.data
     Assert ($repeatApproval.applyId -eq $approval.applyId) '重复确认生成了不同申请单。'
     $listEvents = Run-Chat '查询申请记录' '查询所有出差申请记录' 'slow' @('approval_list')
@@ -129,10 +164,25 @@ try {
     $listText = ($listEvents | Where-Object type -eq 'text' | ForEach-Object { $_.data.delta }) -join ''
     Assert ($listText -match '记录已查询' -and $listText -notmatch '审批单已提交') '查询记录时汇总误报申请已提交。'
     $memory = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $sessionId) -TimeoutSec 10 -WebSession $webSession }
-    Assert (@($memory.turns).Count -ge 10) '会话轮次未写回。'
+    Assert (@($memory.turns).Count -ge 6) ('会话轮次未写回：' + ($memory | ConvertTo-Json -Depth 6 -Compress))
     $eval = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/eval/intent') -TimeoutSec 10 -WebSession $webSession }
     Assert ($eval.total -eq 10) '内置车道演示评测未返回 10 条用例。'
     if ($Restart) {
+        $restartMemory = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $restartSessionId) -TimeoutSec 10 -WebSession $webSession }
+        Assert (@($restartMemory.messages).Count -eq 2 -and @($restartMemory.turns).Count -eq 1) '重启前会话快照不完整。'
+        Assert ($restartMemory.itineraryDraft) '重启前行程草稿丢失。'
+        $restartDraft = $restartMemory.itineraryDraft | ConvertFrom-Json
+        Assert ($restartDraft.departure -eq '杭州' -and $restartDraft.destination -eq '上海' -and $restartDraft.date -eq '2027-01-03') '重启前行程草稿槽位不正确。'
+        $quotedAt = $restartDraft.flightQuote.quotedAt
+        Assert $quotedAt '重启前报价时间丢失。'
+        $missingId = 'missing-' + [guid]::NewGuid().ToString('N')
+        Assert-HttpStatus 404 { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $missingId) -TimeoutSec 10 -WebSession $webSession } '未知会话历史应返回 404。'
+        $newId = 'new-' + [guid]::NewGuid().ToString('N')
+        $null = Run-Chat '未知会话可新建' '查一下北京明天的天气' 'slow' @('weather') -ChatSession $newId
+        $deleted = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/sessions/' + $newId + '?tenantId=tenant-alibaba') -Method Delete -Headers @{ 'X-CSRF-TOKEN' = (Get-Csrf) } -TimeoutSec 10 -WebSession $webSession }
+        Assert ($deleted.deleted) '新建会话清理失败。'
+        Assert-HttpStatus 404 { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $missingId + '?tenantId=tenant-demo') -TimeoutSec 10 -WebSession $webSession } '其他租户的未知会话应返回 404。'
+
         $managed = Get-Content -Raw -Encoding utf8 $stateFile | ConvertFrom-Json
         Assert ($managed.baseUrl -eq $BaseUrl) '重启验收只允许操作 reproduce.ps1 管理的当前服务。'
         & (Join-Path $PSScriptRoot 'reproduce.ps1') -Action Stop
@@ -142,15 +192,50 @@ try {
         & (Join-Path $PSScriptRoot 'reproduce.ps1') @startArgs
         if ($LASTEXITCODE -ne 0) { throw '无法重启当前演示服务。' }
         $webSession = Connect-Demo
+        $foreignPath = $restartSessionId + '?tenantId=tenant-demo'
+        Assert-HttpStatus 403 { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $foreignPath) -TimeoutSec 10 -WebSession $webSession } '跨租户读取应被拒绝'
+        Assert-HttpStatus 403 { Invoke-RestMethod ($BaseUrl + '/api/debug/sessions/' + $foreignPath) -Method Delete -Headers @{ 'X-CSRF-TOKEN' = (Get-Csrf) } -TimeoutSec 10 -WebSession $webSession } '跨租户清理应被拒绝'
+        $foreignUrl = $BaseUrl + '/api/chat/stream?tenantId=tenant-demo&sessionId=' + $restartSessionId + '&query=test'
+        $foreignResponse = Invoke-LocalRequest { Invoke-WebRequest $foreignUrl -TimeoutSec 10 -WebSession $webSession }
+        $foreignEvents = $utf8.GetString($foreignResponse.RawContentStream.ToArray())
+        Assert ($foreignEvents -match 'event:error' -and $foreignEvents -match '拒绝访问' -and $foreignEvents -notmatch 'event:done') '跨租户续聊应被拒绝'
+        $foreignList = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/sessions?tenantId=tenant-demo') -TimeoutSec 10 -WebSession $webSession }
+        Assert ($restartSessionId -notin @($foreignList | ForEach-Object { $_.sessionId })) '跨租户列表泄露会话'
+        Write-Host 'PASS 跨租户列表隔离、拒绝读取、续聊和清理'
+        $restored = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $restartSessionId) -TimeoutSec 10 -WebSession $webSession }
+        Assert (@($restored.messages).Count -eq 2 -and @($restored.turns).Count -eq 1) '重启后会话消息或轮次丢失。'
+        Assert (($restored.itineraryDraft | ConvertFrom-Json).flightQuote.quotedAt -eq $quotedAt) '重启后行程草稿或报价时间变化。'
+        Assert (($restored.messages | ConvertTo-Json -Depth 8 -Compress) -eq ($restartMemory.messages | ConvertTo-Json -Depth 8 -Compress)) '重启后消息内容变化。'
+        $resumedEvents = Run-Chat '重启后续聊预算1500' '帮我规划，预算改为1500元' 'fast' @('flight', 'hotel', 'itinerary') -ChatSession $restartSessionId
+        $resumedFlight = @($resumedEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'flight' })[0].data.data
+        $resumedHotel = @($resumedEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'hotel' })[0].data.data
+        $resumedItinerary = @($resumedEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'itinerary' })[0].data.data
+        Assert ($resumedFlight.route -eq '杭州→上海' -and $resumedFlight.date -eq '2027-01-03') '续聊未沿用原路线和日期。'
+        Assert ($resumedHotel.city -eq '上海' -and $resumedHotel.checkInDate -eq '2027-01-03') '续聊酒店槽位未沿用。'
+        Assert ($resumedItinerary.budget -eq 1500 -and $resumedItinerary.ready -and $resumedItinerary.flightQuote.quotedAt -and $resumedItinerary.flightQuote.quotedAt -ne $quotedAt) '续聊未按新预算重新查询并刷新报价。'
         $persistEvents = Run-Chat '重启后查询申请' '查询所有出差申请记录' 'slow' @('approval_list')
         $persistList = @($persistEvents | Where-Object type -eq 'card' | Where-Object { $_.data.data._card -eq 'approval_list' })[0].data.data
         Assert ($approval.applyId -in @($persistList.records | ForEach-Object { $_.applyId })) '重启后申请记录丢失。'
-        $retryEvents = Run-Chat '重启后重试验收' ('确认 ' + $confirmationId) 'fast' @('approval') -RequestId $approvalRequestId
+        $retryEvents = Run-Chat '重启后重试验收' ('确认 ' + $confirmationId) 'fast' @('approval') -ChatSession $approvalSessionId -RequestId $confirmRequestId
         $retry = @($retryEvents | Where-Object { $_.type -eq 'card' -and $_.data.data._card -eq 'approval' })[0].data.data
         Assert ($retry.applyId -eq $approval.applyId) '重启后重试确认生成了新申请。'
+        $otherTenantBefore = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $otherSessionId + '?tenantId=tenant-demo') -TimeoutSec 10 -WebSession $webSession }
+        $null = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/sessions/' + $restartSessionId + '?tenantId=tenant-alibaba') -Method Delete -Headers @{ 'X-CSRF-TOKEN' = (Get-Csrf) } -TimeoutSec 10 -WebSession $webSession }
+        Assert-HttpStatus 404 { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $restartSessionId) -TimeoutSec 10 -WebSession $webSession } '清理后当前身份仍能读取旧会话。'
+        $otherTenantAfter = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $otherSessionId + '?tenantId=tenant-demo') -TimeoutSec 10 -WebSession $webSession }
+        Assert (@($otherTenantAfter.messages).Count -eq @($otherTenantBefore.messages).Count) '清理会话误删其他租户数据。'
+        & (Join-Path $PSScriptRoot 'reproduce.ps1') -Action Stop
+        if ($LASTEXITCODE -ne 0) { throw '无法停止当前演示服务。' }
+        & (Join-Path $PSScriptRoot 'reproduce.ps1') @startArgs
+        if ($LASTEXITCODE -ne 0) { throw '无法重启当前演示服务。' }
+        $webSession = Connect-Demo
+        Assert-HttpStatus 404 { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $restartSessionId) -TimeoutSec 10 -WebSession $webSession } '清理后重启仍能读取旧会话。'
+        $otherTenantFinal = Invoke-LocalRequest { Invoke-RestMethod ($BaseUrl + '/api/debug/memory/' + $otherSessionId + '?tenantId=tenant-demo') -TimeoutSec 10 -WebSession $webSession }
+        Assert (@($otherTenantFinal.messages).Count -eq @($otherTenantBefore.messages).Count) '清理并重启后其他租户数据丢失。'
     }
     $report = @{ status = 'PASS'; checkedUtc = [DateTime]::UtcNow.ToString('o'); baseUrl = $BaseUrl; sessionId = $sessionId; approvalId = $approval.applyId; cases = @($results.ToArray()); note = '验证 Mock 端到端流程；内置 v1 为模拟对照，不证明真实模型准确率。' }
     $report.restartChecked = [bool]$Restart
+    if ($Restart) { $report.restartSessionId = $restartSessionId; $report.resumedBudget = 1500 }
 } catch {
     $report = @{ status = 'FAIL'; checkedUtc = [DateTime]::UtcNow.ToString('o'); baseUrl = $BaseUrl; sessionId = $sessionId; cases = @($results.ToArray()); error = $_.Exception.Message }
     [System.IO.File]::WriteAllText((Join-Path $localRoot 'verification.json'), ($report | ConvertTo-Json -Depth 12), $utf8)

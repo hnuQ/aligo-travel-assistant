@@ -282,7 +282,9 @@ public final class ScriptDirector {
             return "推理过程：" + rationaleQ + "\n\n决策：" + jsonQ;
         }
 
-        if (mentions(userText, "规划", "行程", "出差", "差旅")) {
+        boolean policy = mentions(userText, "政策", "报销", "差标", "审批流程", "规定");
+        if (mentions(userText, "规划", "行程") || (mentions(userText, "出差", "差旅")
+                && (!policy || mentions(userText, "去", "到", "机票", "酒店")))) {
             intents.add("行程规划");
             targets.add("itinerary");
         }
@@ -290,7 +292,7 @@ public final class ScriptDirector {
             intents.add("信息查询");
             targets.add("info");
         }
-        if (mentions(userText, "政策", "报销", "差标", "预算", "审批流程", "规定")) {
+        if (policy || (userText.contains("预算") && !mentions(userText, "规划", "行程"))) {
             intents.add("知识库问答");
             targets.add("knowledge");
         }

@@ -5,6 +5,7 @@ import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.middleware.MiddlewareBase;
 import io.aligo.travel.context.DynamicPromptStateMachine;
 import io.aligo.travel.context.MemorySharingPolicy;
+import io.aligo.travel.context.SessionMemoryManager;
 import io.aligo.travel.context.SessionMemoryManager.TripState;
 import java.util.function.BiConsumer;
 import reactor.core.publisher.Mono;
@@ -26,18 +27,18 @@ public class DynamicPromptMiddleware implements MiddlewareBase {
     private final TripState trip;
     private final MemorySharingPolicy sharing;
     private final DynamicPromptStateMachine dsp;
-    private final String sessionId;
+    private final SessionMemoryManager.SessionRow session;
     private final String tenantId;
     private final BiConsumer<String, String> snapshotSink;
 
     public DynamicPromptMiddleware(String agentKey, TripState trip, MemorySharingPolicy sharing,
-                                   DynamicPromptStateMachine dsp, String sessionId, String tenantId,
+                                   DynamicPromptStateMachine dsp, SessionMemoryManager.SessionRow session, String tenantId,
                                    BiConsumer<String, String> snapshotSink) {
         this.agentKey = agentKey;
         this.trip = trip;
         this.sharing = sharing;
         this.dsp = dsp;
-        this.sessionId = sessionId;
+        this.session = session;
         this.tenantId = tenantId;
         this.snapshotSink = snapshotSink;
     }
@@ -49,7 +50,7 @@ public class DynamicPromptMiddleware implements MiddlewareBase {
         sb.append('\n').append(dsp.stageBlock(trip)).append('\n');
         // 2) 记忆共享层（最小权限）：按需供给高相关性上下文
         if ("intent".equals(agentKey)) {
-            sb.append(sharing.intentContext(sessionId, 3)).append('\n');
+            sb.append(sharing.intentContext(session, 3)).append('\n');
         }
         if ("itinerary".equals(agentKey) || "info".equals(agentKey) || "approval".equals(agentKey)) {
             sb.append(sharing.tripContext(trip)).append('\n');
