@@ -88,8 +88,8 @@ public class DynamicPromptStateMachine {
         return marker("itinerary") + """
                 你是行程规划智能体（itinerary_planning_agent，Routing：结果回流主规划智能体汇总）。
                 必须按序调用工具完成规划闭环：1) flight_search 查机票 → 2) hotel_search 查酒店 →
-                3) weather_query 查天气 → 4) build_itinerary_card 生成一键下单行程卡片；
-                四轮齐备后输出一段行程总结（提及卡片与后续动作）。
+                3) weather_query 查天气 → 4) build_itinerary_card 校验本轮返回的候选。
+                某项查询失败时继续汇总可用结果。依据卡片的 issues 和 ready 说明缺项或冲突，仅在 ready 为 true 时展示演示下单。
                 """;
     }
 
@@ -107,7 +107,8 @@ public class DynamicPromptStateMachine {
         return marker("knowledge") + """
                 你是知识库问答智能体（rag_knowledge_agent，Routing）。
                 必须用 kb_search 检索当前企业租户的差旅知识库（传入 query 和 topK），
-                基于检索条目回答政策/制度类问题，标明来源条目，结尾给出下一步建议。
+                依据命中条目的摘录回答，引用 documentId、section 和生效日期，并说明这是演示语料。
+                hits 为空时说明缺少当前有效的依据，不给出政策结论。
                 """;
     }
 

@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
+import java.time.Instant;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -21,11 +22,16 @@ public class TravelTools {
 
     private static final ObjectMapper OM = new ObjectMapper();
 
+    public String flight_search(String departure, String destination, String date) {
+        return flight_search(departure, destination, date, null);
+    }
+
     @Tool(description = "查询机票。返回候选航班列表（航班号/时刻/价格），供用户点选。")
     public String flight_search(
             @ToolParam(name = "departure", description = "出发城市，如杭州") String departure,
             @ToolParam(name = "destination", description = "到达城市，如上海") String destination,
-            @ToolParam(name = "date", description = "出发日期，yyyy-MM-dd") String date) {
+            @ToolParam(name = "date", description = "出发日期，yyyy-MM-dd") String date,
+            ItineraryQuotes quotes) {
         requireText(departure, "出发城市");
         requireText(destination, "到达城市");
         requireDate(date, "出发日期");
@@ -49,14 +55,23 @@ public class TravelTools {
         card.put("route", departure + "→" + destination);
         card.put("date", date);
         card.put("flights", flights);
+        stampQuote(card);
+        if (quotes != null) {
+            quotes.flight = OM.valueToTree(card);
+        }
         return toJson(card);
     }
 
-    @Tool(description = "查询酒店。返回候选酒店（名称/星级/价格/差标是否符合），供用户点选。")
+    public String hotel_search(String city, String checkInDate, int nights) {
+        return hotel_search(city, checkInDate, nights, null);
+    }
+
+    @Tool(description = "查询酒店。返回候选编号、名称、每晚报价与最晚入住时间。")
     public String hotel_search(
             @ToolParam(name = "city", description = "城市，如上海") String city,
             @ToolParam(name = "checkInDate", description = "入住日期，yyyy-MM-dd") String checkInDate,
-            @ToolParam(name = "nights", description = "间夜数") int nights) {
+            @ToolParam(name = "nights", description = "间夜数") int nights,
+            ItineraryQuotes quotes) {
         requireText(city, "城市");
         requireDate(checkInDate, "入住日期");
         if (nights < 1 || nights > 365) {
@@ -64,11 +79,14 @@ public class TravelTools {
         }
         int seed = city.hashCode();
         String[] names = {"全季酒店", "如家商旅", "亚朵酒店", "汉庭优佳", "桔子水晶"};
+        String[] checkInUntil = {"21:00", "22:00", "23:59"};
         List<Map<String, Object>> hotels = new java.util.ArrayList<>();
         for (int i = 0; i < 3; i++) {
             int price = 260 + Math.abs(seed + i * 41) % 380;
             Map<String, Object> hotel = new LinkedHashMap<>();
             hotel.put("name", city + names[Math.abs(seed + i) % names.length]);
+            hotel.put("candidateId", city + "-" + (i + 1));
+            hotel.put("checkInUntil", checkInUntil[i]);
             hotel.put("stars", 3 + Math.abs(seed + i) % 3);
             hotel.put("price", price);
             hotel.put("withinPolicy", price <= 500);
@@ -80,12 +98,21 @@ public class TravelTools {
         card.put("checkInDate", checkInDate);
         card.put("nights", nights);
         card.put("hotels", hotels);
+        stampQuote(card);
+        if (quotes != null) {
+            quotes.hotel = OM.valueToTree(card);
+        }
         return toJson(card);
+    }
+
+    public String weather_query(String city) {
+        return weather_query(city, null);
     }
 
     @Tool(description = "查询天气。返回目的地天气概况，供行程体验评估。")
     public String weather_query(
-            @ToolParam(name = "city", description = "城市，如上海") String city) {
+            @ToolParam(name = "city", description = "城市，如上海") String city,
+            ItineraryQuotes quotes) {
         requireText(city, "城市");
         int seed = city.hashCode();
         String[] w = {"晴", "多云", "小雨", "阴", "雷阵雨"};
@@ -98,7 +125,16 @@ public class TravelTools {
         card.put("high", high);
         card.put("low", high - 7);
         card.put("tip", "出行注意温差");
+        if (quotes != null) {
+            quotes.weather = OM.valueToTree(card);
+        }
         return toJson(card);
+    }
+
+    private static void stampQuote(Map<String, Object> card) {
+        card.put("source", "内置模拟查询");
+        card.put("quotedAt", Instant.now().toString());
+        card.put("quoteStatus", "simulated");
     }
 
     @Tool(description = "日期时间转化：把口语化时间表达转成具体日期。")

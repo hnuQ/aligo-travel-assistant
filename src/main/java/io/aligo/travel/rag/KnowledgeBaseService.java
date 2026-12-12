@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import io.agentscope.core.tool.Tool;
 import io.agentscope.core.tool.ToolParam;
 import io.aligo.travel.context.RequestIdentity;
+import java.time.LocalDate;
+import java.time.ZoneId;
 import org.springframework.stereotype.Component;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -24,27 +26,50 @@ import java.util.Map;
 @Component
 public class KnowledgeBaseService {
 
-    private record Entry(String tenant, String title, List<String> tags, String content) {
+    private record Entry(String tenant, String section, String title, List<String> tags, String content,
+                         LocalDate effectiveFrom, LocalDate effectiveUntil) {
+        Entry(String tenant, String section, String title, List<String> tags, String content) {
+            this(tenant, section, title, tags, content, LocalDate.of(2025, 1, 1), null);
+        }
+
+        boolean activeOn(LocalDate date) {
+            return !date.isBefore(effectiveFrom) && (effectiveUntil == null || !date.isAfter(effectiveUntil));
+        }
+
+        String documentId() {
+            return tenant + "-travel-demo";
+        }
+
+        String text() {
+            return "【" + title + "】" + content;
+        }
     }
 
     private static final List<Entry> CORPUS = List.of(
-            new Entry("tenant-alibaba", "差旅住宿差标", List.of("差标", "住宿", "酒店", "标准"),
+            new Entry("tenant-alibaba", "lodging", "差旅住宿差标", List.of("差标", "住宿", "酒店", "标准"),
                     "阿里巴巴集团员工出差住宿差标：一线城市（北上广深）400 元/晚封顶；二线城市 350 元/晚；三线及以下 300 元/晚。总监及以上职级上浮 25%。"),
-            new Entry("tenant-alibaba", "差旅交通差标", List.of("机票", "高铁", "交通", "差标"),
+            new Entry("tenant-alibaba", "transport", "差旅交通差标", List.of("机票", "高铁", "交通", "差标"),
                     "国内差旅交通差标：经济舱机票；高铁二等座。因行程冲突产生改签费的，凭项目出差单按 80% 报销。旺季（十一、春节）错峰率超 60% 的机票不受价上限限制。"),
-            new Entry("tenant-alibaba", "预算与差标的区别", List.of("预算", "差标", "区别"),
+            new Entry("tenant-alibaba", "budget", "预算与差标的区别", List.of("预算", "差标", "区别"),
                     "预算是指本次差旅出行的整体预算费用。差标是指本次差旅中，出行人乘坐飞机以及入住酒店等差旅类目的费用标准。系统默认预算 ≤ 差标总和，超预算需要走二次审批。"),
-            new Entry("tenant-alibaba", "出差申请审批流程", List.of("审批", "申请", "流程", "OA"),
+            new Entry("tenant-alibaba", "approval", "出差申请审批流程", List.of("审批", "申请", "流程", "OA"),
                     "出差申请审批流程：提交行程 → 直属上级审批（24h）→ HR 备案（48h）。紧急出差可走'先出差后补单'，补单须在出差结束后 5 个工作日内完成。申请需包含目的地、时间、预算、出差事由。"),
-            new Entry("tenant-alibaba", "差旅报销材料清单", List.of("报销", "发票", "材料", "清单"),
+            new Entry("tenant-alibaba", "reimbursement", "差旅报销材料清单", List.of("报销", "发票", "材料", "清单"),
                     "差旅报销材料清单：1) 机票行程单或电子发票；2) 酒店发票（需注明住宿人）；3) 出差审批单截图；4) 高铁车票纸质原件或电子票。材料不全的报销单笔次将退回。"),
-            new Entry("tenant-demo", "差旅通用政策", List.of("差标", "机票", "酒店"),
+            new Entry("tenant-demo", "general", "差旅通用政策", List.of("差标", "机票", "酒店"),
                     "示例企业差旅政策：境内机票经济舱、酒店 300 元封顶；申请需提前 1 个工作日提交并形成 OA 流。"),
-            new Entry("tenant-demo", "紧急出差说明", List.of("紧急", "出差", "补单"),
-                    "示例企业紧急出差说明：紧急出差可在起飞前 2 小时内提交'紧急流水号'申请，事后 3 天内补办完整手续。"));
+            new Entry("tenant-demo", "emergency", "紧急出差说明", List.of("紧急", "出差", "补单"),
+                    "示例企业紧急出差说明：紧急出差可在起飞前 2 小时内提交'紧急流水号'申请，事后 3 天内补办完整手续。"),
+            new Entry("tenant-demo", "general-2024", "差旅通用政策（旧版）", List.of("差标", "机票", "酒店"),
+                    "旧版演示政策：酒店 250 元封顶。", LocalDate.of(2024, 1, 1), LocalDate.of(2024, 12, 31)));
 
     /** 关键词打分检索（本地简化向量）：tags 命中的权重 3，content 命中的权重 1。 */
     public List<String> search(String tenantId, String query, int topK) {
+        return searchEntries(tenantId, query, topK, LocalDate.now(ZoneId.of("Asia/Shanghai")))
+                .stream().map(Entry::text).toList();
+    }
+
+    private List<Entry> searchEntries(String tenantId, String query, int topK, LocalDate date) {
         if (tenantId == null || tenantId.isBlank()) {
             throw new IllegalArgumentException("知识库检索必须提供租户上下文");
         }
@@ -58,7 +83,7 @@ public class KnowledgeBaseService {
         }
         List<Scored> ranked = new ArrayList<>();
         for (Entry e : CORPUS) {
-            if (!e.tenant().equals(tenantId)) {
+            if (!e.tenant().equals(tenantId) || !e.activeOn(date)) {
                 continue;
             }
             double score = 0;
@@ -78,12 +103,7 @@ public class KnowledgeBaseService {
         }
         // 严格租户隔离：当前租户无结果时返回空列表，不借用其他企业政策。
         ranked.sort((a, b) -> Double.compare(b.score(), a.score()));
-        List<String> out = new ArrayList<>();
-        for (int i = 0; i < Math.min(topK, ranked.size()); i++) {
-            Entry e = ranked.get(i).entry();
-            out.add("【" + e.title() + "】" + e.content());
-        }
-        return out;
+        return ranked.stream().limit(topK).map(Scored::entry).toList();
     }
 
     private List<String> tokenize(String query) {
@@ -124,14 +144,20 @@ public class KnowledgeBaseService {
             if (identity == null) {
                 throw new IllegalArgumentException("知识库检索缺少服务端身份上下文");
             }
-            List<String> hits = kb.search(identity.tenantId(), query, topK);
+            LocalDate asOf = LocalDate.now(ZoneId.of("Asia/Shanghai"));
+            List<Entry> hits = kb.searchEntries(identity.tenantId(), query, topK, asOf);
             List<Map<String, Object>> items = new ArrayList<>();
             for (int i = 0; i < hits.size(); i++) {
-                items.add(Map.of("idx", i + 1, "text", hits.get(i)));
+                Entry entry = hits.get(i);
+                items.add(Map.of("idx", i + 1, "text", entry.text(), "documentId", entry.documentId(),
+                        "section", entry.section(), "sectionTitle", entry.title(), "excerpt", entry.content(),
+                        "effectiveFrom", entry.effectiveFrom().toString(),
+                        "sourceLocator", "内置演示知识库/" + entry.documentId() + "/" + entry.section()));
             }
             Map<String, Object> card = new LinkedHashMap<>();
             card.put("_card", "kb");
             card.put("tenant", identity.tenantId());
+            card.put("asOf", asOf.toString());
             card.put("hits", items);
             try {
                 return OM.writeValueAsString(card);

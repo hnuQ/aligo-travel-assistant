@@ -42,7 +42,7 @@ public final class ScriptDirector {
                                         String userId, String tenantId, ToolExecutionState toolState) {
         ResponseSpec spec = new ResponseSpec();
         spec.tenantId = tenantId;
-        if (toolState != null && toolState.failed()) {
+        if (toolState != null && toolState.failed() && (!"itinerary".equals(agentKey) || toolRound >= 4)) {
             spec.thinking = "工具执行失败，停止后续操作并保留失败原因";
             spec.text = "本次操作未完成：" + toolState.error()
                     + "。请检查输入或联系管理员后重试；不要将本结果视为已提交或已查询成功。";
@@ -77,7 +77,7 @@ public final class ScriptDirector {
                         spec.toolInput = Map.of("city", dst);
                     }
                     case 3 -> {
-                        spec.thinking = "信息齐全，生成行程卡片（一键下单入口）";
+                        spec.thinking = "核对本轮查询结果、日期和预算，标出待补项";
                         spec.toolName = "build_itinerary_card";
                         spec.toolInput = Map.of(
                                 "departure", dep, "destination", dst, "date", date,
@@ -360,17 +360,15 @@ public final class ScriptDirector {
         }
         return switch (agentKey) {
             case "info" -> "信息查询：查询结果见卡片。";
-            case "knowledge" -> "政策问答：检索结果见知识卡片。";
-            case "itinerary" -> "行程规划：机票、酒店、天气与一键下单卡片已生成。";
+            case "knowledge" -> text.isBlank() ? "政策问答：检索结果见知识卡片。" : "政策问答：" + text;
+            case "itinerary" -> "行程规划：候选、预算和待核实项见行程卡片。";
             default -> text.isBlank() ? "子任务：已完成。" : text;
         };
     }
 
     private static String finalItineraryText(String dep, String dst, String date) {
         return String.format(
-                "已为您规划 %s → %s（%s）的行程：机票、酒店、天气见上方卡片。"
-                        + "可直接在一键下单。如需调整出发时间或酒店档次，告诉我即可；"
-                        + "若本次为差旅，我还可以同时提交出差申请走审批。",
+                "%s → %s（%s）的行程结果见上方卡片，请核对候选、预算和待核实项。",
                 dep, dst, date);
     }
 

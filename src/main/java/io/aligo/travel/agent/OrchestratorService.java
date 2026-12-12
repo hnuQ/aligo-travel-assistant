@@ -31,6 +31,7 @@ import io.aligo.travel.observe.Span.Type;
 import io.aligo.travel.observe.Trace;
 import io.aligo.travel.thought.TaskCollector;
 import io.aligo.travel.thought.TaskPrintHook;
+import io.aligo.travel.tool.ItineraryQuotes;
 import reactor.core.publisher.Flux;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -419,6 +420,8 @@ public class OrchestratorService {
                 .sessionId(spec.session().sessionId)
                 .userId(spec.session().userId)
                 .put(RequestIdentity.class, identity)
+                .put(ItineraryQuotes.class, new ItineraryQuotes(spec.trip().budget,
+                        spec.trip().departure != null && spec.trip().destination != null, spec.trip().date != null))
                 .build();
 
         StringBuilder answer = new StringBuilder();
