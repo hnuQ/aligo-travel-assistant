@@ -26,8 +26,8 @@ public class MemorySharingPolicy {
     }
 
     /** L1：精简对话记录（对话记录表最近 N 轮），意图识别消歧的原料。 */
-    public String intentContext(String sessionId, int lastN) {
-        List<SessionMemoryManager.TurnRow> rows = memory.turns(sessionId, lastN);
+    public String intentContext(SessionMemoryManager.SessionRow session, int lastN) {
+        List<SessionMemoryManager.TurnRow> rows = memory.turns(session, lastN);
         if (rows.isEmpty()) {
             return "";
         }

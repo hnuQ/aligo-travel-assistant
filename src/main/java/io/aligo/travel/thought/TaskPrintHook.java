@@ -11,6 +11,7 @@ import io.agentscope.core.message.ToolResultBlock;
 import io.agentscope.core.message.ToolResultState;
 import io.aligo.travel.observe.Span.Type;
 import io.aligo.travel.observe.FlowTracer;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
@@ -45,6 +46,7 @@ public class TaskPrintHook implements Hook {
     private final Map<String, String> spanByToolCall = new ConcurrentHashMap<>();
     private volatile boolean failed;
     private volatile String failureMessage;
+    private final List<String> cardTypes = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     public TaskPrintHook(String agentKey, String agentName, TaskCollector collector, FlowTracer tracer,
                          int level, String parentSpanKey, String parentNodeId, Consumer<String> cardSink) {
@@ -65,6 +67,11 @@ public class TaskPrintHook implements Hook {
 
     public String failureMessage() {
         return failureMessage;
+    }
+
+    /** 当前智能体实际产出的卡片类型，供主智能体按子任务汇总。 */
+    public List<String> cardTypes() {
+        return List.copyOf(cardTypes);
     }
 
     @Override
@@ -131,8 +138,24 @@ public class TaskPrintHook implements Hook {
             }
         }
         // 卡片数据与任务映射：tool_result 中带 _card 标记的 JSON 直接推给输出层
-        if (cardSink != null && result.contains("_card")) {
-            cardSink.accept(result);
+        if (result.contains("_card")) {
+            try {
+                String json = result;
+                var parsed = new com.fasterxml.jackson.databind.ObjectMapper().readTree(json);
+                if (parsed.isTextual()) {
+                    json = parsed.asText();
+                    parsed = new com.fasterxml.jackson.databind.ObjectMapper().readTree(json);
+                }
+                var type = parsed.path("_card");
+                if (type.isTextual() && !type.asText().isBlank()) {
+                    cardTypes.add(type.asText());
+                }
+            } catch (Exception ex) {
+                log.warn("无法解析卡片类型，子结果将不声明卡片", ex);
+            }
+            if (cardSink != null) {
+                cardSink.accept(result);
+            }
         }
     }
 

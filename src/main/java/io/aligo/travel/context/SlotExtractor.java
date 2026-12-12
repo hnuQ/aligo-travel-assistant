@@ -29,7 +29,12 @@ public final class SlotExtractor {
             "珠海", "惠州", "中山", "台州", "温州", "泉州", "常州", "徐州", "三亚", "丽江",
             "大理", "桂林", "黄山", "九江", "赣州", "洛阳", "唐山", "秦皇岛", "威海", "烟台");
 
-    private static final Pattern ROUTE_ARROW = Pattern.compile("([\\u4e00-\\u9fa5]{2,3})(?:到|去|→|->|往|飞)([\\u4e00-\\u9fa5]{2,3})");
+    private static final String CITY_PATTERN = String.join("|", CITIES);
+    private static final Pattern ROUTE_ARROW =
+            Pattern.compile("(" + CITY_PATTERN + ")\\s*(?:到|去|→|->|往|飞)\\s*(" + CITY_PATTERN + ")");
+    private static final Pattern DEPARTURE = Pattern.compile(
+            "(?:沿用出发城市：|出发地(?:改为|改成|是|为|[:：])?|从)\\s*(" + CITY_PATTERN + ")|(" + CITY_PATTERN + ")出发");
+    private static final Pattern DESTINATION = Pattern.compile("沿用目的地：\\s*(" + CITY_PATTERN + ")");
     private static final Pattern DATE_EXPLICIT = Pattern.compile("((?:19|20)\\d{2})[年\\-/](\\d{1,2})[月\\-/](\\d{1,2})日?");
     private static final Pattern DATE_MD = Pattern.compile("(\\d{1,2})月(\\d{1,2})日");
 
@@ -42,22 +47,35 @@ public final class SlotExtractor {
         String dst = null;
 
         Matcher m = ROUTE_ARROW.matcher(query);
-        if (m.find() && CITIES.contains(m.group(1)) && CITIES.contains(m.group(2))) {
+        if (m.find()) {
             dep = m.group(1);
             dst = m.group(2);
         } else {
-            for (String city : CITIES) {
-                if (!query.contains(city)) {
-                    continue;
-                }
-                if (dst == null || query.indexOf(city) > query.indexOf(dst)) {
-                    dst = city;
+            Matcher departure = DEPARTURE.matcher(query);
+            if (departure.find()) {
+                dep = departure.group(1) != null ? departure.group(1) : departure.group(2);
+                query = departure.replaceFirst("");
+            }
+            Matcher recoveredDestination = DESTINATION.matcher(query);
+            if (recoveredDestination.find()) {
+                dst = recoveredDestination.group(1);
+            } else {
+                for (String city : CITIES) {
+                    if (!query.contains(city)) {
+                        continue;
+                    }
+                    if (dst == null || query.indexOf(city) > query.indexOf(dst)) {
+                        dst = city;
+                    }
                 }
             }
         }
 
         String date = null;
-        if (query.contains("大后天")) {
+        Matcher absolute = Pattern.compile("绝对日期：\\s*((?:19|20)\\d{2}-\\d{2}-\\d{2})").matcher(query);
+        if (absolute.find()) {
+            date = absolute.group(1);
+        } else if (query.contains("大后天")) {
             date = today.plusDays(3).format(DATE_FMT);
         } else if (query.contains("后天")) {
             date = today.plusDays(2).format(DATE_FMT);
@@ -89,11 +107,11 @@ public final class SlotExtractor {
     }
 
     private static String extractBudget(String query) {
-        Matcher bm = Pattern.compile("(\\d{3,6})\\s*(?:元|块)?\\s*预算").matcher(query);
+        Matcher bm = Pattern.compile("(?<![\\d.])(\\d+(?:\\.\\d+)?)\\s*(?:元|块)?\\s*预算").matcher(query);
         if (bm.find()) {
             return bm.group(1);
         }
-        Matcher bp = Pattern.compile("预算\\s*(\\d{3,6})").matcher(query);
+        Matcher bp = Pattern.compile("预算\\s*(?:改为|调整为|改成|为|[:：])?\\s*(\\d+(?:\\.\\d+)?)").matcher(query);
         return bp.find() ? bp.group(1) : null;
     }
 

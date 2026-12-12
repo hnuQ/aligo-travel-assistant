@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.ModelAttribute;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -205,12 +206,29 @@ public class DebugController extends AuthenticatedUserController {
     public Map<String, Object> memory(@PathVariable String sessionId,
             @RequestParam(required = false) String tenantId,
             @ModelAttribute("authenticatedUser") AuthenticatedUser user) {
-        var session = requireOwnedSession(sessionId, user, tenantId);
+        var snapshot = requireOwnedSnapshot(sessionId, user, tenantId);
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("session", session);
-        m.put("messages", memory.messages(sessionId));
-        m.put("turns", memory.turns(sessionId, 20));
+        m.put("session", snapshot.session());
+        m.put("messages", snapshot.messages());
+        List<SessionMemoryManager.TurnRow> turns = snapshot.turns();
+        m.put("turns", turns.size() > 20 ? turns.subList(turns.size() - 20, turns.size()) : turns);
+        m.put("itineraryDraft", snapshot.itineraryDraft());
         return m;
+    }
+
+    @DeleteMapping("/sessions/{sessionId}")
+    public Map<String, Object> deleteSession(@PathVariable String sessionId,
+            @RequestParam(required = false) String tenantId,
+            @ModelAttribute("authenticatedUser") AuthenticatedUser user) {
+        String tenant = WebIdentitySupport.tenantId(tenantId, user);
+        try {
+            memory.deleteOwned(sessionId, user.userId(), tenant);
+        } catch (SessionMemoryManager.SessionAccessDeniedException e) {
+            throw accessDenied();
+        } catch (SessionMemoryManager.SessionNotFoundException e) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "会话不存在");
+        }
+        return Map.of("deleted", true, "sessionId", sessionId);
     }
 
     @GetMapping("/sessions")
@@ -235,19 +253,19 @@ public class DebugController extends AuthenticatedUserController {
         return trace;
     }
 
-    private SessionMemoryManager.SessionRow requireOwnedSession(
+    private SessionMemoryManager.SessionSnapshotView requireOwnedSnapshot(
             String sessionId, AuthenticatedUser user, String requestedTenant) {
         String userId = user.userId();
         String tenantId = WebIdentitySupport.tenantId(requestedTenant, user);
-        var session = memory.get(sessionId);
-        if (session == null) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "会话不存在");
-        }
-        if (!java.util.Objects.equals(session.userId, userId)
-                || !java.util.Objects.equals(session.tenantId, tenantId)) {
+        try {
+            var snapshot = memory.getOwned(sessionId, userId, tenantId);
+            if (snapshot == null) {
+                throw new ResponseStatusException(HttpStatus.NOT_FOUND, "会话不存在");
+            }
+            return snapshot;
+        } catch (SessionMemoryManager.SessionAccessDeniedException e) {
             throw accessDenied();
         }
-        return session;
     }
 
     private static ResponseStatusException accessDenied() {

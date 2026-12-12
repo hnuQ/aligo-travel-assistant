@@ -32,12 +32,18 @@ public class IntentClassifier {
             new Rule(Pattern.compile("^(?:为我规划行程|开始规划|帮我规划)"),
                     "行程规划", "itinerary", "itinerary_planning_agent", Mode.ROUTING),
             new Rule(Pattern.compile("^(?:为我提申请|提交出差申请|提申请)"),
-                    "提申请", "approval", "approval_agent", Mode.ROUTING));
+                    "提申请", "approval", "approval_agent", Mode.ROUTING),
+            new Rule(Pattern.compile("^确认\\s+\\S+$"),
+                    "确认出差申请", "approval", "approval_agent", Mode.ROUTING));
 
     /**
      * 规则匹配：命中返回决策（fastLane=true），未命中返回 null（走慢车道）。
      */
     public IntentDecision classify(String userInput) {
+        if (Pattern.compile("^(?:为我规划行程|开始规划|帮我规划|为我提申请|提交出差申请|提申请)"
+                + "[^。；;]*[，,]\\s*(?:并|顺便|同时|另外|还有|再)").matcher(userInput).find()) {
+            return null;
+        }
         Map<String, Boolean> seen = new LinkedHashMap<>();
         IntentDecision d = new IntentDecision();
         StringBuilder intents = new StringBuilder();

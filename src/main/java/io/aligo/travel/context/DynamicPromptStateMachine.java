@@ -19,8 +19,21 @@ public class DynamicPromptStateMachine {
 
     // ------------------------------------------------------------------ 状态更新
 
+    /** 审批操作只使用本轮申请信息，不读取或修改行程草稿。 */
+    static boolean isApprovalRequest(String query) {
+        if (query == null) {
+            return false;
+        }
+        String text = query.trim();
+        return text.matches("确认\\s+CONF-\\S+")
+                || text.contains("申请") || text.contains("提单") || text.contains("审批");
+    }
+
     /** 本轮 query 的槽位写入会话状态机；要素齐备自动进入 PLAN 阶段。 */
     public void updateSlots(SessionMemoryManager.TripState trip, String query) {
+        if (isApprovalRequest(query)) {
+            return;
+        }
         var slots = SlotExtractor.extract(query, LocalDate.now(ZoneId.of("Asia/Shanghai")));
         if (slots.get("departure") != null) {
             trip.departure = slots.get("departure");
@@ -37,6 +50,28 @@ public class DynamicPromptStateMachine {
         if (trip.destination != null && trip.date != null) {
             trip.stage = "PLAN";
         }
+    }
+
+    /** 给真实模型和Mock补齐本轮未明确给出的槽位；本轮明确值优先。 */
+    public String enrichQuery(String query, SessionMemoryManager.TripState trip) {
+        if (isApprovalRequest(query)) {
+            return query;
+        }
+        var current = SlotExtractor.extract(query, LocalDate.now(ZoneId.of("Asia/Shanghai")));
+        StringBuilder enriched = new StringBuilder(query);
+        if (trip.departure != null && current.get("departure") == null) {
+            enriched.append("（沿用出发城市：").append(trip.departure).append("）");
+        }
+        if (trip.destination != null && current.get("destination") == null) {
+            enriched.append("（沿用目的地：").append(trip.destination).append("）");
+        }
+        if (trip.date != null && current.get("date") == null) {
+            enriched.append("（绝对日期：").append(trip.date).append("，不得改写为其他日期）");
+        }
+        if (trip.budget != null && current.get("budget") == null) {
+            enriched.append("（预算：").append(trip.budget).append("元）");
+        }
+        return enriched.toString();
     }
 
     // ------------------------------------------------------------------ 基词
@@ -88,8 +123,8 @@ public class DynamicPromptStateMachine {
         return marker("itinerary") + """
                 你是行程规划智能体（itinerary_planning_agent，Routing：结果回流主规划智能体汇总）。
                 必须按序调用工具完成规划闭环：1) flight_search 查机票 → 2) hotel_search 查酒店 →
-                3) weather_query 查天气 → 4) build_itinerary_card 生成一键下单行程卡片；
-                四轮齐备后输出一段行程总结（提及卡片与后续动作）。
+                3) weather_query 查天气 → 4) build_itinerary_card 校验本轮返回的候选。
+                某项查询失败时继续汇总可用结果。依据卡片的 issues 和 ready 说明缺项或冲突，仅在 ready 为 true 时展示演示下单。
                 """;
     }
 
@@ -107,7 +142,8 @@ public class DynamicPromptStateMachine {
         return marker("knowledge") + """
                 你是知识库问答智能体（rag_knowledge_agent，Routing）。
                 必须用 kb_search 检索当前企业租户的差旅知识库（传入 query 和 topK），
-                基于检索条目回答政策/制度类问题，标明来源条目，结尾给出下一步建议。
+                依据命中条目的摘录回答，引用 documentId、section 和生效日期，并说明这是演示语料。
+                hits 为空时说明缺少当前有效的依据，不给出政策结论。
                 """;
     }
 
@@ -115,8 +151,8 @@ public class DynamicPromptStateMachine {
     public String approvalPrompt() {
         return marker("approval") + """
                 你是出差申请智能体（approval_agent，Routing）。
-                必须用 approval_submit 提交出差申请单（目的地、日期、预算、事由齐备后发起），
-                输出申请结果摘要与审批流说明。
+                必须先用 approval_submit 准备申请单并展示目的地、日期、预算、事由和确认编号，
+                明确告知尚未提交；只有用户明确确认后才调用 approval_confirm，拒绝或未确认不得写入。
                 """;
     }
 

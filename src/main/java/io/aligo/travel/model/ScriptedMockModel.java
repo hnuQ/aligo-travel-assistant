@@ -19,6 +19,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -53,10 +54,47 @@ public class ScriptedMockModel implements Model {
 
         ResponseSpec spec = ScriptDirector.nextStep(agentKey, userText, toolRound,
                 userId, tenantId, toolState);
-        if ("knowledge".equals(agentKey) && toolRound > 0
-                && Boolean.FALSE.equals(latestKnowledgeHasHits(messages))) {
-            spec.text = "未检索到匹配的差旅政策条目，不能据此给出报销或差标结论。"
-                    + "请确认所属企业租户，或联系管理员补充知识库后重试。";
+        if ("knowledge".equals(agentKey) && toolRound > 0 && !toolState.failed()) {
+            JsonNode hits = latestKnowledgeHits(messages);
+            if (hits == null) {
+                spec.text = "未能读取政策依据，请核对知识库结果后重试。";
+            } else if (hits.isEmpty()) {
+                spec.text = "未检索到匹配的差旅政策条目，不能据此给出报销或差标结论。"
+                        + "请确认所属企业租户，或联系管理员补充知识库后重试。";
+            } else {
+                JsonNode evidence = hits.get(0);
+                spec.text = "演示语料摘录：" + evidence.path("excerpt").asText()
+                        + "\n来源：" + evidence.path("sourceLocator").asText()
+                        + "，生效日期 " + evidence.path("effectiveFrom").asText() + "。";
+            }
+        }
+        if ("approval".equals(agentKey) && toolRound > 0) {
+            JsonNode latest = latestApprovalCard(messages);
+            if (latest != null && "approval_confirmation".equals(latest.path("_card").asText())) {
+                if ("确认".equals(userText.trim())) {
+                    String confirmationId = latest.path("confirmationId").asText();
+                    if (!confirmationId.isBlank()) {
+                        spec.toolName = "approval_confirm";
+                        spec.toolInput = Map.of("confirmationId", confirmationId);
+                        spec.thinking = "用户已明确确认，使用当前会话的待确认编号提交申请";
+                        spec.text = null;
+                    }
+                } else {
+                    spec.text = "已保留待确认申请，尚未提交。修改申请信息后会生成新的确认编号，需要重新确认。";
+                }
+            } else if (latest != null && "approval".equals(latest.path("_card").asText())) {
+                spec.text = "出差申请已提交（审批单见上方卡片），审批通过后会短信通知。";
+            }
+        }
+        if ("approval".equals(agentKey) && toolRound == 0
+                && userText.trim().matches("确认\\s+CONF-\\S+")) {
+            spec.toolName = "approval_confirm";
+            spec.toolInput = Map.of("confirmationId", userText.trim().substring(3).trim());
+            spec.thinking = "用户已明确确认，提交其指定的待确认申请编号";
+            spec.text = null;
+        }
+        if ("approval".equals(agentKey) && "确认".equals(userText.trim()) && toolRound == 0) {
+            spec.text = "请使用待确认卡片中的按钮完成确认，不要直接发送不含编号的“确认”。";
         }
         ChatResponse response = toChatResponse(spec, inputTokensOf(messages));
 
@@ -183,7 +221,7 @@ public class ScriptedMockModel implements Model {
         return state;
     }
 
-    private Boolean latestKnowledgeHasHits(List<Msg> messages) {
+    private JsonNode latestKnowledgeHits(List<Msg> messages) {
         ObjectMapper mapper = new ObjectMapper();
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
@@ -204,11 +242,43 @@ public class ScriptedMockModel implements Model {
                         if (card.isTextual()) {
                             card = mapper.readTree(card.asText());
                         }
-                        if (card.isObject() && card.has("hits")) {
-                            return card.get("hits").isArray() && card.get("hits").size() > 0;
+                        if (card != null && card.path("hits").isArray()) {
+                            return card.get("hits");
                         }
                     } catch (Exception ignored) {
                         // 无法解析时保留原剧本，不把未知结果误报为空。
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private JsonNode latestApprovalCard(List<Msg> messages) {
+        ObjectMapper mapper = new ObjectMapper();
+        for (int i = messages.size() - 1; i >= 0; i--) {
+            Msg message = messages.get(i);
+            if (message.getRole() == MsgRole.USER) {
+                break;
+            }
+            for (ToolResultBlock result : message.getContentBlocks(ToolResultBlock.class)) {
+                if (result.getOutput() == null) {
+                    continue;
+                }
+                for (var block : result.getOutput()) {
+                    if (!(block instanceof TextBlock text) || text.getText() == null) {
+                        continue;
+                    }
+                    try {
+                        JsonNode card = mapper.readTree(text.getText());
+                        if (card.isTextual()) {
+                            card = mapper.readTree(card.asText());
+                        }
+                        if (card.isObject() && card.path("_card").asText().startsWith("approval")) {
+                            return card;
+                        }
+                    } catch (Exception ignored) {
+                        // 非审批工具结果不参与确认判断。
                     }
                 }
             }

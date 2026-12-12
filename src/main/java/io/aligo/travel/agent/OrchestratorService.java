@@ -31,6 +31,7 @@ import io.aligo.travel.observe.Span.Type;
 import io.aligo.travel.observe.Trace;
 import io.aligo.travel.thought.TaskCollector;
 import io.aligo.travel.thought.TaskPrintHook;
+import io.aligo.travel.tool.ItineraryQuotes;
 import reactor.core.publisher.Flux;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -102,15 +103,17 @@ public class OrchestratorService {
 
     public void handle(ChatRequest req, EventSink sink) {
         String tenant = req.tenantId() == null || req.tenantId().isBlank() ? "tenant-alibaba" : req.tenantId();
-        SessionRow session;
+        SessionRow session = null;
         FlowTracer tracer = null;
         try {
             session = memory.getOrCreate(req.sessionId(), req.userId(), tenant);
             // 同一会话的状态写入、意图识别和回答写回必须串行，避免并发请求覆盖槽位与消息顺序。
             synchronized (session) {
                 String sessionId = session.sessionId;
-                TripState trip = session.trip;
-                memory.appendMsg(sessionId, "user", "user", req.query());
+                SessionMemoryManager.RoundDraft draft = memory.startRound(session);
+                TripState trip = draft.trip();
+                draft.appendMsg("user", "user", req.query());
+                ItineraryDraftTracker itineraryDraft = new ItineraryDraftTracker(draft.itineraryDraft());
 
                 tracer = new FlowTracer(sessionId, req.userId(), tenant, req.query());
                 MemoryStack stack = new MemoryStack(sessionId);
@@ -122,23 +125,27 @@ public class OrchestratorService {
                         "provider", modelFactory.activeProvider(),
                         "tenant", tenant));
 
-                dsp.updateSlots(trip, req.query());
-
-                // 1) 快慢车道意图识别
+                // 先按原话识别意图，避免历史预算把天气查询变成政策问答。
                 IntentDecision decision = decide(req.query(), session, tracer, collector, stack, trip, sink);
+                if (draft.itineraryDraft() == null
+                        || decision.targets.stream().anyMatch(t -> "itinerary".equals(t.agentKey()))) {
+                    dsp.updateSlots(trip, req.query());
+                }
                 tracer.setLane(decision.fastLane ? "fast" : "slow");
                 emitMeta(sink, decision);
 
-                // 2) Handoffs + Routing 混合调度
-                String finalText = dispatch(req.query(), decision, session, tracer, collector, stack, trip, sink,
-                        req.idempotencyKey());
+                // 2) Handoffs + Routing 混合调度；恢复的槽位明确提供给模型和Mock。
+                String finalText = dispatch(req.query(), decision, session,
+                        tracer, collector, stack, trip, sink, req.idempotencyKey(), itineraryDraft);
 
-                // 3) 上下文工程：写回三张表
+                // 3) 完整轮次成功后才原子落盘并发布内存快照。
                 String intents = String.join("/", decision.intents);
                 String agents = decision.targets.stream().map(Target::agentName).distinct()
                         .reduce((a, b) -> a + " → " + b).orElse("-");
-                memory.appendTurn(sessionId, req.query(), FlowTracer.abbrev(finalText, 600), intents, agents);
-                memory.appendMsg(sessionId, "assistant", "main_plan_agent", finalText);
+                draft.appendTurn(req.query(), FlowTracer.abbrev(finalText, 600), intents, agents);
+                draft.appendMsg("assistant", "main_plan_agent", finalText);
+                draft.itineraryDraft(itineraryDraft.json());
+                memory.commitRound(session, draft);
 
                 Trace t = tracer.finish();
                 traceStore.add(t);
@@ -184,7 +191,7 @@ public class OrchestratorService {
         // 慢车道：意图识别智能体（显式推理两段式输出）
         AgentRun res = runAgent(new AgentRun(
                 "intent", "intent_recognition_agent", dsp.intentPrompt(),
-                query, 0, null, session, tracer, collector, stack, trip, sink, false, null));
+                query, 0, null, session, tracer, collector, stack, trip, sink, false, null, null));
         IntentDecision d = parseDecision(res.text(), query, tracer);
         return d;
     }
@@ -280,9 +287,10 @@ public class OrchestratorService {
 
     private String dispatch(String query, IntentDecision decision, SessionRow session,
                             FlowTracer tracer, TaskCollector collector, MemoryStack stack,
-                            TripState trip, EventSink sink, String idempotencyKey) {
+                            TripState trip, EventSink sink, String idempotencyKey,
+                            ItineraryDraftTracker itineraryDraft) {
         boolean hasHandoff = decision.targets.stream().anyMatch(t -> t.mode() == Mode.HANDOFF);
-        List<Map<String, String>> subResults = new ArrayList<>();
+        List<SubAgentResult> subResults = new ArrayList<>();
         String handoffText = "";
 
         for (Target t : decision.targets) {
@@ -293,31 +301,36 @@ public class OrchestratorService {
                 case "approval" -> dsp.approvalPrompt();
                 default -> dsp.infoPrompt();
             };
+            String input = switch (t.agentKey()) {
+                case "itinerary", "info" -> dsp.enrichQuery(decision.rewrittenQuery, trip);
+                default -> decision.rewrittenQuery;
+            };
             AgentRun res = runAgent(new AgentRun(
                     t.agentKey(), t.agentName(), prompt,
-                    decision.rewrittenQuery, 1, null, session, tracer, collector, stack, trip,
-                    sink, true, idempotencyKey));
-            subResults.add(Map.of("agentName", t.agentName(), "text", res.text(),
-                    "failed", String.valueOf(res.failed())));
+                    input, 1, null, session, tracer, collector, stack,
+                    "approval".equals(t.agentKey()) ? new TripState() : trip,
+                    sink, true, idempotencyKey, itineraryDraft));
+            subResults.add(res.failed()
+                    ? SubAgentResult.failure(t.agentKey(), t.agentName(), res.cardTypes(),
+                            res.text(), res.failureReason())
+                    : SubAgentResult.success(t.agentKey(), t.agentName(), res.cardTypes(), res.text()));
             if (t.mode() == Mode.HANDOFF) {
                 handoffText = res.text();
             }
         }
 
         if (hasHandoff && decision.targets.size() == 1) {
-            // 单个 Handoffs：子智能体接管本轮，直接输出最终回答
+            // 单个 Handoffs：子智能体接管本轮，直接输出最终回答。
             return handoffText;
         }
-        // 单 Routing 或混合多意图：全部子结果回流主规划智能体汇总，避免丢结果
-        StringBuilder sb = new StringBuilder("原计划请求：").append(query).append("\n\n子智能体结果汇总：\n");
-        for (Map<String, String> r : subResults) {
-            sb.append("- ").append(r.get("agentName"))
-                    .append(" status=").append(r.get("failed"))
-                    .append(" 结果：\n").append(r.get("text")).append("\n\n");
-        }
+        // 单 Routing 或混合多意图：结构化结果回流，失败只影响对应子任务。
+        Map<String, Object> summaryInput = new LinkedHashMap<>();
+        summaryInput.put("query", query);
+        summaryInput.put("results", subResults);
         AgentRun main = runAgent(new AgentRun(
                 "main", "main_plan_agent", dsp.mainPlanPrompt(decision),
-                sb.toString(), 0, null, session, tracer, collector, stack, trip, sink, true, null));
+                writeJson(summaryInput), 0, null, session, tracer, collector, stack, trip,
+                sink, true, null, itineraryDraft));
         return main.text();
     }
 
@@ -339,13 +352,17 @@ public class OrchestratorService {
         final EventSink sink;
         final boolean streamText;
         final String idempotencyKey;
+        final ItineraryDraftTracker itineraryDraft;
         boolean failed;
+        String failureReason;
         String finalText = "";
+        List<String> cardTypes = new ArrayList<>();
 
         AgentRun(String agentKey, String agentName, String sysPrompt, String input,
                  int plannedLevel, String parentSpanKey, SessionRow session,
                  FlowTracer tracer, TaskCollector collector, MemoryStack stack,
-                 TripState trip, EventSink sink, boolean streamText, String idempotencyKey) {
+                 TripState trip, EventSink sink, boolean streamText, String idempotencyKey,
+                 ItineraryDraftTracker itineraryDraft) {
             this.agentKey = agentKey;
             this.agentName = agentName;
             this.sysPrompt = sysPrompt;
@@ -360,6 +377,7 @@ public class OrchestratorService {
             this.sink = sink;
             this.streamText = streamText;
             this.idempotencyKey = idempotencyKey;
+            this.itineraryDraft = itineraryDraft;
         }
 
         String agentKey() { return agentKey; }
@@ -376,7 +394,10 @@ public class OrchestratorService {
         EventSink sink() { return sink; }
         boolean streamText() { return streamText; }
         String idempotencyKey() { return idempotencyKey; }
+        ItineraryDraftTracker itineraryDraft() { return itineraryDraft; }
         boolean failed() { return failed; }
+        String failureReason() { return failureReason; }
+        List<String> cardTypes() { return List.copyOf(cardTypes); }
         String text() { return finalText; }
     }
 
@@ -399,13 +420,13 @@ public class OrchestratorService {
 
         String traceId = spec.tracer().trace().id;
         DynamicPromptMiddleware mw = new DynamicPromptMiddleware(
-                spec.agentKey(), spec.trip(), sharing, dsp, spec.session().sessionId,
+                spec.agentKey(), spec.trip(), sharing, dsp, spec.session(),
                 spec.session().tenantId,
                 (a, p) -> promptStore.put(traceId, a, spec.trip().stage, p));
         TaskPrintHook hook = new TaskPrintHook(
                 spec.agentKey(), spec.agentName(), spec.collector(), spec.tracer(),
                 spec.plannedLevel() + 1, agentSpanParent, planned.id,
-                cardJson -> emitCard(spec.sink(), spec.agentKey(), cardJson));
+                cardJson -> emitCard(spec.sink(), spec.agentKey(), cardJson, spec.itineraryDraft()));
 
         RequestIdentity identity = new RequestIdentity(spec.session().userId,
                 spec.session().tenantId, spec.session().sessionId, spec.idempotencyKey());
@@ -415,6 +436,8 @@ public class OrchestratorService {
                 .sessionId(spec.session().sessionId)
                 .userId(spec.session().userId)
                 .put(RequestIdentity.class, identity)
+                .put(ItineraryQuotes.class, new ItineraryQuotes(spec.trip().budget,
+                        spec.trip().departure != null && spec.trip().destination != null, spec.trip().date != null))
                 .build();
 
         StringBuilder answer = new StringBuilder();
@@ -481,7 +504,9 @@ public class OrchestratorService {
                         ? resultMsg[0].getTextContent() : "";
         spec.finalText = text;
         spec.failed = failed[0] || hook.failed();
-        String agentError = failed[0] ? failureMessage[0] : hook.failureMessage();
+        spec.failureReason = failed[0] ? failureMessage[0] : hook.failureMessage();
+        spec.cardTypes = hook.cardTypes();
+        String agentError = spec.failureReason;
         if (spec.failed && text.isBlank()) {
             text = agentError == null ? "智能体执行失败" : "本次操作未完成：" + agentError;
             spec.finalText = text;
@@ -496,7 +521,15 @@ public class OrchestratorService {
         }
     }
 
-    private void emitCard(EventSink sink, String agent, String cardJson) {
+    private String writeJson(Object value) {
+        try {
+            return om.writeValueAsString(value);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("序列化子智能体汇总结果失败", e);
+        }
+    }
+
+    private void emitCard(EventSink sink, String agent, String cardJson, ItineraryDraftTracker itineraryDraft) {
         try {
             Object parsed = om.readValue(cardJson, Object.class);
             Map<?, ?> card;
@@ -507,6 +540,9 @@ public class OrchestratorService {
             } else {
                 log.warn("card skip: unexpected type={}", parsed == null ? "null" : parsed.getClass().getSimpleName());
                 return;
+            }
+            if (itineraryDraft != null && "itinerary".equals(card.get("_card"))) {
+                itineraryDraft.record(writeJson(card));
             }
             Map<String, Object> payload = new LinkedHashMap<>();
             payload.put("agent", agent);
@@ -539,6 +575,23 @@ public class OrchestratorService {
             case "approval" -> "提交出差申请";
             default -> name;
         };
+    }
+
+    /** 本轮最后一张行程卡随会话保存；后续未生成新卡片的轮次保留上一份草稿。 */
+    private static final class ItineraryDraftTracker {
+        private String json;
+
+        ItineraryDraftTracker(String previousJson) {
+            this.json = previousJson;
+        }
+
+        void record(String cardJson) {
+            this.json = cardJson;
+        }
+
+        String json() {
+            return json;
+        }
     }
 
     private static String str(Object o) {

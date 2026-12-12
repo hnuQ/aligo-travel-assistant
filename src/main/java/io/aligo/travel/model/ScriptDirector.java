@@ -1,5 +1,7 @@
 package io.aligo.travel.model;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.aligo.travel.context.SlotExtractor;
 import java.time.LocalDate;
 import java.time.ZoneId;
@@ -16,6 +18,8 @@ import java.util.Map;
  * 设计下的典型输出，保证演示 100% 可复现；接入真实模型时代码路径完全一致。
  */
 public final class ScriptDirector {
+
+    private static final ObjectMapper OM = new ObjectMapper();
 
     private ScriptDirector() {
     }
@@ -38,7 +42,7 @@ public final class ScriptDirector {
                                         String userId, String tenantId, ToolExecutionState toolState) {
         ResponseSpec spec = new ResponseSpec();
         spec.tenantId = tenantId;
-        if (toolState != null && toolState.failed()) {
+        if (toolState != null && toolState.failed() && (!"itinerary".equals(agentKey) || toolRound >= 4)) {
             spec.thinking = "工具执行失败，停止后续操作并保留失败原因";
             spec.text = "本次操作未完成：" + toolState.error()
                     + "。请检查输入或联系管理员后重试；不要将本结果视为已提交或已查询成功。";
@@ -73,7 +77,7 @@ public final class ScriptDirector {
                         spec.toolInput = Map.of("city", dst);
                     }
                     case 3 -> {
-                        spec.thinking = "信息齐全，生成行程卡片（一键下单入口）";
+                        spec.thinking = "核对本轮查询结果、日期和预算，标出待补项";
                         spec.toolName = "build_itinerary_card";
                         spec.toolInput = Map.of(
                                 "departure", dep, "destination", dst, "date", date,
@@ -148,6 +152,12 @@ public final class ScriptDirector {
                 return spec;
             }
             case "approval" -> {
+                if (userText.trim().matches("确认\\s+CONF-\\S+") && toolRound == 0) {
+                    spec.thinking = "用户确认指定申请，调用确认工具校验编号、会话与摘要";
+                    spec.toolName = "approval_confirm";
+                    spec.toolInput = Map.of("confirmationId", userText.trim().substring(3).trim());
+                    return spec;
+                }
                 if (isApprovalQuery(userText)) {
                     if (toolRound == 0) {
                         spec.thinking = "识别到申请记录查询意图，拉取当前用户的申请单";
@@ -160,7 +170,7 @@ public final class ScriptDirector {
                     return spec;
                 }
                 if (toolRound == 0) {
-                    spec.thinking = "生成出差申请单：目的地/日期/预算要素齐全后发起审批流";
+                    spec.thinking = "准备出差申请单并展示目的地、日期、预算和事由，等待用户明确确认";
                     spec.toolName = "approval_submit";
                     spec.toolInput = Map.of(
                             "destination", pick(userText, "destination", today),
@@ -169,54 +179,51 @@ public final class ScriptDirector {
                             "reason", userText.length() > 40 ? userText.substring(0, 40) : userText);
                     return spec;
                 }
-                spec.text = "出差申请已提交（审批单见上方卡片），审批通过后会短信通知。"
-                        + "通过后我可以直接帮你一键下单机票酒店。";
+                spec.text = "出差申请待确认（见上方确认卡片），请核对目的地、日期、预算和事由。"
+                        + "点击卡片中的“确认提交”按钮后才会写入申请记录，目前尚未提交。";
                 return spec;
             }
-case "main" -> {
-                    // 主规划智能体汇总（Routing 收尾）：从"子智能体结果汇总"输入提取要点做商旅风格收尾
-                    String q = extractAfter(userText, "原计划请求：");
+            case "main" -> {
+                    JsonNode input = parseSummaryInput(userText);
+                    String q = input.path("query").asText("");
                     StringBuilder bullets = new StringBuilder();
-                    boolean hasFailure = userText.contains("status=true");
-                    if (hasFailure) {
-                        bullets.append("存在执行失败步骤，不能认定本次操作已全部完成；");
-                    }
-                    if (userText.contains("itinerary_planning_agent")) {
-                        bullets.append(hasFailure
-                                ? "行程规划：执行失败，请以失败步骤和上方详情为准；"
-                                : "行程规划：机票/酒店/天气与一键下单卡片已生成；");
-                    }
-                    if (userText.contains("rag_knowledge_agent")) {
-                        bullets.append(hasFailure
-                                ? "政策问答：检索未成功，不能认定已取得政策；"
-                                : userText.contains("未检索到匹配的差旅政策条目")
-                                        ? "政策问答：当前租户未检索到匹配条目，不能给出政策结论；"
-                                        : "政策问答：知识库条目已检索（见知识卡片）；");
-                    }
-                    if (userText.contains("approval_agent")) {
-                        if (isApprovalQuery(q)) {
-                            bullets.append(hasFailure
-                                    ? "出差申请：记录查询未完成，请以失败提示为准；"
-                                    : "出差申请：记录已查询，见上方列表卡片；");
+                    int failures = 0;
+                    int successes = 0;
+                    boolean approvalQuery = false;
+                    boolean awaitingConfirmation = false;
+                    for (JsonNode result : input.path("results")) {
+                        String resultAgentKey = result.path("agentKey").asText("");
+                        String text = result.path("text").asText("");
+                        boolean failed = "FAILED".equals(result.path("status").asText());
+                        if ("approval".equals(resultAgentKey) && isApprovalQuery(q + text)) {
+                            approvalQuery = true;
+                        }
+                        if (failed) {
+                            failures++;
+                            String failure = "knowledge".equals(resultAgentKey) ? "检索未成功" : "未完成";
+                            bullets.append(summaryLabel(resultAgentKey)).append("：").append(failure)
+                                    .append("，原因：")
+                                    .append(result.path("failureReason").asText("子智能体执行失败"))
+                                    .append("。\n");
                         } else {
-                            bullets.append(hasFailure
-                                    ? "出差申请：提交结果不确定或失败，请查询申请记录确认后再重试；"
-                                    : "出差申请：审批单已提交，等待上级审批；");
+                            successes++;
+                            String cards = result.path("cards").toString();
+                            bullets.append(summarySuccess(resultAgentKey, cards, text)).append('\n');
+                            awaitingConfirmation |= "approval".equals(resultAgentKey)
+                                    && cards.contains("approval_confirmation");
+
                         }
                     }
-                    if (userText.contains("info_query_agent")) {
-                        bullets.append(hasFailure
-                                ? "信息查询：查询未完成，请以失败提示为准；"
-                                : "信息查询：查询结果见卡片；");
+                    String status = failures == 0 ? "已完成"
+                            : successes == 0 ? "本次处理未全部完成" : "本次处理存在部分失败";
+                    spec.thinking = "按子任务独立汇总状态、卡片和失败原因，避免失败项污染成功项";
+                    spec.text = status + "对「" + (q.isBlank() ? userText : q) + "」的统筹处理。\n"
+                            + bullets;
+                    if (approvalQuery || awaitingConfirmation) {
+                        spec.text += "如需调整申请信息或继续办理，请告诉我。";
+                    } else {
+                        spec.text += "如需调整（时间/酒店档次/改签）直接告诉我。";
                     }
-                    if (bullets.length() == 0) {
-                        bullets.append("各子智能体结果见上方卡片与详情；");
-                    }
-                    spec.thinking = "子智能体结果已回流，按主链路做跨智能体汇总收尾";
-                    spec.text = (hasFailure ? "本次处理未全部完成：" : "已完成对「")
-                            + (q.isBlank() ? userText : q) + (hasFailure ? "」。" : "」的统筹处理。")
-                            + bullets + "如需调整（时间/酒店档次/改签）直接告诉我；若本次为差旅，"
-                            + "我可以同时提交出差申请走审批。";
                     return spec;
                 }
                 default -> {
@@ -238,7 +245,7 @@ case "main" -> {
         return switch (slot) {
             case "departure" -> "杭州";
             case "destination" -> "上海";
-            case "date" -> today.plusDays(2).toString();
+            case "date" -> today.plusDays(1).toString();
             default -> "";
         };
     }
@@ -275,7 +282,9 @@ case "main" -> {
             return "推理过程：" + rationaleQ + "\n\n决策：" + jsonQ;
         }
 
-        if (mentions(userText, "规划", "行程", "出差", "差旅")) {
+        boolean policy = mentions(userText, "政策", "报销", "差标", "审批流程", "规定");
+        if (mentions(userText, "规划", "行程") || (mentions(userText, "出差", "差旅")
+                && (!policy || mentions(userText, "去", "到", "机票", "酒店")))) {
             intents.add("行程规划");
             targets.add("itinerary");
         }
@@ -283,12 +292,16 @@ case "main" -> {
             intents.add("信息查询");
             targets.add("info");
         }
-        if (mentions(userText, "政策", "报销", "差标", "预算", "审批流程", "规定")) {
+        if (policy || (userText.contains("预算") && !mentions(userText, "规划", "行程"))) {
             intents.add("知识库问答");
             targets.add("knowledge");
         }
         if (mentions(userText, "申请", "提单", "审批")) {
             intents.add("提申请");
+            targets.add("approval");
+        }
+        if (userText.trim().matches("确认\\s+CONF-\\S+")) {
+            intents.add("确认出差申请");
             targets.add("approval");
         }
         if (intents.isEmpty()) {
@@ -316,22 +329,48 @@ case "main" -> {
         return "推理过程：" + rationale + "\n\n决策：" + json;
     }
 
-    /** 截取 anchor 之后到行末的文本（main 汇总剧本用）。 */
-    private static String extractAfter(String text, String anchor) {
-        int i = text.indexOf(anchor);
-        if (i < 0) {
-            return "";
+    private static JsonNode parseSummaryInput(String userText) {
+        try {
+            return OM.readTree(userText);
+        } catch (Exception e) {
+            return OM.createObjectNode().put("query", userText);
         }
-        String tail = text.substring(i + anchor.length());
-        int e = tail.indexOf(10);
-        return (e < 0 ? tail : tail.substring(0, e)).trim();
+    }
+
+    private static String summaryLabel(String agentKey) {
+        return switch (agentKey) {
+            case "info" -> "信息查询";
+            case "knowledge" -> "政策问答";
+            case "approval" -> "出差申请";
+            case "itinerary" -> "行程规划";
+            default -> "子任务";
+        };
+    }
+
+    private static String summarySuccess(String agentKey, String cards, String text) {
+        if ("approval".equals(agentKey)) {
+            if (cards.contains("approval_confirmation")) {
+                return "出差申请：待确认，请核对目的地、日期、预算和事由后再确认，尚未提交。";
+            }
+            if (cards.contains("approval_list")) {
+                return "出差申请：记录已查询，见上方列表卡片。";
+            }
+            return "出差申请：审批单已提交，等待上级审批。";
+        }
+        if ("knowledge".equals(agentKey) && text.contains("未检索到匹配的差旅政策条目")) {
+            return "政策问答：未检索到匹配的差旅政策条目，不能据此给出报销或差标结论。";
+        }
+        return switch (agentKey) {
+            case "info" -> "信息查询：查询结果见卡片。";
+            case "knowledge" -> text.isBlank() ? "政策问答：检索结果见知识卡片。" : "政策问答：" + text;
+            case "itinerary" -> "行程规划：候选、预算和待核实项见行程卡片。";
+            default -> text.isBlank() ? "子任务：已完成。" : text;
+        };
     }
 
     private static String finalItineraryText(String dep, String dst, String date) {
         return String.format(
-                "已为您规划 %s → %s（%s）的行程：机票、酒店、天气见上方卡片。"
-                        + "可直接在一键下单。如需调整出发时间或酒店档次，告诉我即可；"
-                        + "若本次为差旅，我还可以同时提交出差申请走审批。",
+                "%s → %s（%s）的行程结果见上方卡片，请核对候选、预算和待核实项。",
                 dep, dst, date);
     }
 

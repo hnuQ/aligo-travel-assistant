@@ -9,6 +9,9 @@ travel:
     # dashscope 无 key 时自动降级 mock，保证系统在任何环境可复现
     fallback-to-mock: true
 
+  # 单进程会话与行程草稿的JSON快照目录；可用 travel.session-dir 覆盖。
+  session-dir: data/sessions
+
 logging:
   level:
     io.aligo.travel: INFO
