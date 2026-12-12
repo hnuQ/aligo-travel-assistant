@@ -54,10 +54,19 @@ public class ScriptedMockModel implements Model {
 
         ResponseSpec spec = ScriptDirector.nextStep(agentKey, userText, toolRound,
                 userId, tenantId, toolState);
-        if ("knowledge".equals(agentKey) && toolRound > 0
-                && Boolean.FALSE.equals(latestKnowledgeHasHits(messages))) {
-            spec.text = "未检索到匹配的差旅政策条目，不能据此给出报销或差标结论。"
-                    + "请确认所属企业租户，或联系管理员补充知识库后重试。";
+        if ("knowledge".equals(agentKey) && toolRound > 0 && !toolState.failed()) {
+            JsonNode hits = latestKnowledgeHits(messages);
+            if (hits == null) {
+                spec.text = "未能读取政策依据，请核对知识库结果后重试。";
+            } else if (hits.isEmpty()) {
+                spec.text = "未检索到匹配的差旅政策条目，不能据此给出报销或差标结论。"
+                        + "请确认所属企业租户，或联系管理员补充知识库后重试。";
+            } else {
+                JsonNode evidence = hits.get(0);
+                spec.text = "演示语料摘录：" + evidence.path("excerpt").asText()
+                        + "\n来源：" + evidence.path("sourceLocator").asText()
+                        + "，生效日期 " + evidence.path("effectiveFrom").asText() + "。";
+            }
         }
         if ("approval".equals(agentKey) && toolRound > 0) {
             JsonNode latest = latestApprovalCard(messages);
@@ -212,7 +221,7 @@ public class ScriptedMockModel implements Model {
         return state;
     }
 
-    private Boolean latestKnowledgeHasHits(List<Msg> messages) {
+    private JsonNode latestKnowledgeHits(List<Msg> messages) {
         ObjectMapper mapper = new ObjectMapper();
         for (int i = messages.size() - 1; i >= 0; i--) {
             Msg message = messages.get(i);
@@ -233,8 +242,8 @@ public class ScriptedMockModel implements Model {
                         if (card.isTextual()) {
                             card = mapper.readTree(card.asText());
                         }
-                        if (card.isObject() && card.has("hits")) {
-                            return card.get("hits").isArray() && card.get("hits").size() > 0;
+                        if (card != null && card.path("hits").isArray()) {
+                            return card.get("hits");
                         }
                     } catch (Exception ignored) {
                         // 无法解析时保留原剧本，不把未知结果误报为空。

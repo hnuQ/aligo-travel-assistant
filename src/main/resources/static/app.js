@@ -341,8 +341,9 @@ function renderCard(parent, data) {
         <td>${e(f && f.cabin)}</td><td class="price">¥${e(f && f.price)}</td></tr>`) + `</table>`;
   } else if (type === "hotel") {
     el.innerHTML = `<div class="t">🏨 酒店候选 · ${e(data.city)} · 入住 ${e(data.checkInDate)}（${e(data.nights)} 晚）</div><table>
-      <tr><th>酒店</th><th>星级</th><th>价格/晚</th><th>差标内</th></tr>` +
-      rows(data.hotels, h => `<tr><td>${e(h && h.name)}</td><td>${"★".repeat(Math.max(0, Math.min(5, Number(h && h.stars) || 0)))}</td>
+      <tr><th>酒店</th><th>星级</th><th>最晚入住</th><th>价格/晚</th><th>差标内</th></tr>` +
+      rows(data.hotels, h => `<tr><td>${e(h && h.name)}<div class="src">${e(h && h.candidateId)}</div></td>
+        <td>${"★".repeat(Math.max(0, Math.min(5, Number(h && h.stars) || 0)))}</td><td>${e(h && h.checkInUntil)}</td>
         <td class="price">¥${e(h && h.price)}</td><td>${h && h.withinPolicy ? "<span class='ok'>✓</span>" : "<span class='no'>✗</span>"}</td></tr>`) + `</table>`;
   } else if (type === "weather") {
     el.innerHTML = `<div class="t">🌤 目的地天气 · ${e(data.city)}</div>
@@ -351,11 +352,16 @@ function renderCard(parent, data) {
     el.innerHTML = `<div class="t">🕘 时间解析</div>
       <div class="kv"><div>原文 <b>${e(data.expression)}</b></div><div>日期 <b>${e(data.parsedDate)}</b>（${e(data.weekday)}）${e(data.slot)}</div></div>`;
   } else if (type === "itinerary") {
+    const quote = q => q ? `<div class="src">${e(q.source)} · ${e(q.quotedAt)} · 模拟报价</div>` : "";
+    const issues = rows(data.issues, issue => `<li>${e(issue)}</li>`);
     el.innerHTML = `<div class="t">🧳 行程卡片 · ${e(data.departure)} → ${e(data.destination)} · ${e(data.date)}</div>
-      <div class="kv"><div>航班 <b>${e(data.flightNo)}</b> <span class="price">¥${e(data.flightPrice)}</span></div>
-      <div>酒店 <b>${e(data.hotelName)}</b> <span class="price">¥${e(data.hotelPrice)}</span></div>
-      <div>预估总计 <b class="price">¥${e(data.totalEstimate)}</b></div></div>
-      <button class="order" onclick="this.textContent='已下单（演示）';this.disabled=true">一键下单</button>`;
+      <div class="kv"><div>航班 <b>${e(data.flightNo || "待核实")}</b>
+      ${data.flightPrice == null ? "" : `<span class="price">¥${e(data.flightPrice)}</span>`}${quote(data.flightQuote)}</div>
+      <div>酒店 <b>${e(data.hotelName || "待核实")}</b>
+      ${data.hotelPrice == null ? "" : `<span class="price">¥${e(data.hotelPrice)}/晚</span>`}${quote(data.hotelQuote)}</div>
+      <div>机票与住宿预估合计 <b class="price">${data.totalEstimate == null ? "待核实" : "¥" + e(data.totalEstimate)}</b></div></div>` +
+      (issues ? `<ul>${issues}</ul>` : "") +
+      (data.ready === true ? `<button class="order" onclick="this.textContent='已下单（演示）';this.disabled=true">一键下单（演示）</button>` : "");
   } else if (type === "approval_list") {
     var rowsHtml = rows(data.records, r => `<tr><td>${e(r && r.applyId)}</td><td>${e(r && r.destination)}</td><td>${e(r && r.date)}</td><td>${e(r && r.budget)}</td><td class="ok">${e(r && r.status)}</td></tr>`);
     el.innerHTML = `<div class="t">📂 出差申请记录 · 共 ${e(data.count)} 条</div>` + (rowsHtml ? "<table><tr><th>单号</th><th>目的地</th><th>日期</th><th>预算</th><th>状态</th></tr>" + rowsHtml + "</table>" : "<div class=\"kv\"><div>暂无申请记录</div></div>");
@@ -387,9 +393,11 @@ function renderCard(parent, data) {
       <tr><td>状态</td><td class="ok">${e(data.status)}</td></tr>
       <tr><td>SLA</td><td>${e(data.sla)}</td></tr></table>`;
   } else if (type === "kb") {
+    const hits = rows(data.hits, h => `<div><b>${e(h.sectionTitle || h.idx)}</b>
+      <div>${e(h.excerpt || h.text)}</div>
+      ${h.sourceLocator ? `<div class="src">${e(h.sourceLocator)} · 生效日期 ${e(h.effectiveFrom)}</div>` : ""}</div>`);
     el.innerHTML = `<div class="t">📚 知识库命中 · 租户 ${e(data.tenant)}</div>` +
-      rows(data.hits, h => `<div style="font-size:12.5px;line-height:1.6;margin:4px 0">${e(h && h.idx)}. ${e(h && h.text)}</div>`) +
-      `<div class="src">来源：内置差旅知识库（模拟 MaxKB 标准化 API）</div>`;
+      (hits || `<div>未找到当前有效的政策依据。</div>`);
   } else {
     el.textContent = JSON.stringify(data);
   }
